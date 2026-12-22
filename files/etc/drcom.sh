@@ -15,13 +15,16 @@
 #       wifi  -> metric10 via 5G 中继
 #       cpe   -> metric10 via CPE
 #       none  -> 不加覆盖
-#   - 每轮三路并发、每路两个目标并发（单个 2 秒超时）；任何一路连续 2 次
-#     探测失败就移出，只有另一条校园线可用就单线，两条都不可用才用 CPE。
+#   - 每轮三路并发；每路依次尝试三个 HTTPS 目标（单个 4 秒超时，成功即停，
+#     不做 HTTP 80 探测，有些校园出口会拦 80）；三路共三个并发 TLS 连接，
+#     不用九个同时握手，避免把 MT7621 的 CPU/校园 AP 压到探针超时。
+#     任何一路连续 2 次探测失败就移出，只有另一条校园线可用就单线，两条
+#     都不可用才用 CPE。
 #     掉线那一路按 10s 起步退避重新登录；
 #     接口返回成功且联网验证后，还要连续 2 次探测成功并稳定 20 秒才重新加入。
-#   - 有线探针: pref190 + from WAN_IP to 223.5.5.5/223.6.6.6 lookup 100
-#     中继探针: pref191 + lookup 101；CPE 探针: pref192 + lookup 91
-#     认证网关: pref195 (有线) / 196 (中继) from IP to SRV lookup 100/101
+#   - 每路一条本机源地址规则（pref190/191/192 + iif lo from 自己的 IP lookup
+#     自己的表 100/101/91）。curl --interface 绑定源地址后，探测（任意 HTTPS
+#     域名）和认证网关都固定走自己的出口；只匹配本机生成的包，不碰转发。
 #   - bond 时 pref170 fwmark 0x1 lookup 101，nft 在 prerouting 对来自
 #     br-lan 的 IPv4 TCP/UDP 按五元组 jhash 对 100 取模：落在 wan_share %
 #     内写 meta mark 0（走有线），其余写 1（走 5G 中继），同一连接稳定；
@@ -57,8 +60,7 @@ PREF_WAN_PORTAL=195
 PREF_WIFI_PORTAL=196
 ACTIVE_METRIC=10
 LAN_GUARD="192.168.0.0/16"
-PROBE_IPS="223.5.5.5 223.6.6.6"
-CHECK_TIMEOUT=2
+CHECK_TIMEOUT=4
 LOOP_SLEEP=2
 TRAFFIC_SAVE_INTERVAL=300
 FAIL_LIMIT=2
@@ -387,43 +389,28 @@ remove_probe_rules() {
 }
 
 add_route_rules() {
-    local rip
     if [ -n "$WAN_IP" ]; then
-        for rip in $PROBE_IPS; do
-            ip rule add pref "$PREF_WAN_PROBE" from "$WAN_IP" to "$rip" lookup "$WAN_TABLE" 2>/dev/null
-        done
-        ip rule add pref "$PREF_WAN_PORTAL" from "$WAN_IP" to "$SRV" lookup "$WAN_TABLE" 2>/dev/null
+        ip rule add pref "$PREF_WAN_PROBE" iif lo from "$WAN_IP" lookup "$WAN_TABLE" 2>/dev/null
     fi
     if [ -n "$WIFI_IP" ]; then
-        for rip in $PROBE_IPS; do
-            ip rule add pref "$PREF_WIFI_PROBE" from "$WIFI_IP" to "$rip" lookup "$WIFI_TABLE" 2>/dev/null
-        done
-        ip rule add pref "$PREF_WIFI_PORTAL" from "$WIFI_IP" to "$SRV" lookup "$WIFI_TABLE" 2>/dev/null
+        ip rule add pref "$PREF_WIFI_PROBE" iif lo from "$WIFI_IP" lookup "$WIFI_TABLE" 2>/dev/null
     fi
     if [ -n "$CPE_IP" ]; then
-        for rip in $PROBE_IPS; do
-            ip rule add pref "$PREF_CPE_PROBE" from "$CPE_IP" to "$rip" lookup "$CPE_TABLE" 2>/dev/null
-        done
+        ip rule add pref "$PREF_CPE_PROBE" iif lo from "$CPE_IP" lookup "$CPE_TABLE" 2>/dev/null
     fi
 }
 
-# 源+目的都匹配的规则只影响本守护进程绑定源地址的探测/认证流量，
-# 不碰局域网转发、dnsmasq 上游 DNS 或 DHCP 续租。
+# 本机源地址规则（iif lo + from IP）覆盖所有目的地，因此 HTTPS 探测的域名
+# 换 CDN IP 也不受影响，认证网关也走自己的表；iif lo 保证只影响本机生成的包，
+# 不碰局域网转发、dnsmasq 上游 DNS 或 DHCP 续租。195/196 是旧版认证专用规则，
+# 不再创建，但 remove_probe_rules 仍会清理历史残留。
 sync_probe_rules() {
     local key="$WAN_IP|$WIFI_IP|$CPE_IP"
-    local expected=0 actual rip
-    if [ -n "$WAN_IP" ]; then
-        for rip in $PROBE_IPS; do expected=$((expected + 1)); done
-        expected=$((expected + 1))
-    fi
-    if [ -n "$WIFI_IP" ]; then
-        for rip in $PROBE_IPS; do expected=$((expected + 1)); done
-        expected=$((expected + 1))
-    fi
-    if [ -n "$CPE_IP" ]; then
-        for rip in $PROBE_IPS; do expected=$((expected + 1)); done
-    fi
-    actual=$(ip rule show 2>/dev/null | grep -cE "^(${PREF_WAN_PROBE}|${PREF_WIFI_PROBE}|${PREF_CPE_PROBE}|${PREF_WAN_PORTAL}|${PREF_WIFI_PORTAL}):")
+    local expected=0 actual
+    [ -n "$WAN_IP" ] && expected=$((expected + 1))
+    [ -n "$WIFI_IP" ] && expected=$((expected + 1))
+    [ -n "$CPE_IP" ] && expected=$((expected + 1))
+    actual=$(ip rule show 2>/dev/null | grep -E "^(${PREF_WAN_PROBE}|${PREF_WIFI_PROBE}|${PREF_CPE_PROBE}):" | grep -c "iif lo")
     if [ "$key" = "$RULES_KEY" ] && [ "$actual" = "$expected" ]; then
         return 0
     fi
@@ -628,43 +615,50 @@ cleanup_policy() {
     fi
 }
 
-# ---------- 健康检查（纯 IP，不依赖 DNS） ----------
-# 只信任 223.5.5.5 / 223.6.6.6 的 404 + text/plain + nosniff + 恰好 1 字节
-# 换行的响应。每个请求都绑定探测源地址；两个目标并发，成功一个即可，避免
-# 一个慢请求阻塞另一个。不要加入不在探测规则里的备用 URL（v8 教训：落到
-# 主表会经 CPE 得到“假在线”）。
+# ---------- 健康检查（HTTPS，校验证书） ----------
+# 每路依次尝试三个提供方的目标，成功即停止，任一返回预期的有效响应即算在线：
+#   阿里云 robots.txt -> 200 + User-agent:
+#   小米 generate_204 -> 204 + 空响应体
+#   百度 robots.txt -> 200 + Baiduspider
+# HTTPS 校验证书，门户劫持页或坏证书不会得到 200。每个请求用 --interface
+# 绑定源地址，配合 iif lo + from IP 的规则固定走自己的表。不探测 HTTP 80：
+# 实测该校园出口会拦 80 但 HTTPS 正常，旧 HTTP 探针因此误判全部离线。
 probe_url() {
-    local src="$1" url="$2" hdr="$3" body="$4" code body_len
+    local src="$1" url="$2" hdr="$3" body="$4" want="$5" marker="$6" code body_len
     : > "$hdr"
     : > "$body"
     code=$(curl -sS -m "$CHECK_TIMEOUT" --interface "$src" \
         -D "$hdr" -o "$body" -w '%{http_code}' "$url" 2>/dev/null)
-    body_len=$(wc -c < "$body" 2>/dev/null | tr -d ' ')
-    if [ "$code" = "404" ] && [ "$body_len" = "1" ] \
-        && grep -qi '^content-type:[[:space:]]*text/plain' "$hdr" \
-        && grep -qi '^x-content-type-options:[[:space:]]*nosniff' "$hdr"; then
-        return 0
+    [ "$code" = "$want" ] || return 1
+    if [ -n "$marker" ]; then
+        grep -q "$marker" "$body" 2>/dev/null || return 1
+    else
+        body_len=$(wc -c < "$body" 2>/dev/null | tr -d ' ')
+        [ "$body_len" = "0" ] || return 1
     fi
-    return 1
+    return 0
 }
 
-# 同一路的两个目标并发，任一通过即在线。tag 用于隔离临时文件；并发调用
-# http_ok 时必须传不同的 tag。
+# 三路各自调用 http_ok（并发），但同一路内部是回退顺序：通常第一个 204/200
+# 就成功。只有第一个目标不可用才试第二个，避免 9 个 TLS 握手同时挤在 MT7621
+# 上把 CPU/校园 AP 压垮造成误判。tag 用于隔离临时文件；并发调用时必须不同。
 http_ok() {
-    local src="$1" tag="${2:-default}" dir p1 p2 rc1 rc2
+    local src="$1" tag="${2:-default}" dir
     dir="/tmp/drcom_http.${tag}.$$"
     rm -rf "$dir"
     mkdir -p "$dir" || return 1
-    probe_url "$src" "http://223.5.5.5/" "$dir/a.hdr" "$dir/a.body" & p1=$!
-    probe_url "$src" "http://223.6.6.6/" "$dir/b.hdr" "$dir/b.body" & p2=$!
-    wait "$p1"; rc1=$?
-    wait "$p2"; rc2=$?
+    if probe_url "$src" "https://www.aliyun.com/robots.txt" "$dir/a.hdr" "$dir/a.body" 200 "User-agent:" \
+        || probe_url "$src" "https://connect.rom.miui.com/generate_204" "$dir/a.hdr" "$dir/a.body" 204 "" \
+        || probe_url "$src" "https://www.baidu.com/robots.txt" "$dir/a.hdr" "$dir/a.body" 200 "Baiduspider"; then
+        rm -rf "$dir"
+        return 0
+    fi
     rm -rf "$dir"
-    [ "$rc1" -eq 0 ] || [ "$rc2" -eq 0 ]
+    return 1
 }
 
-# 一轮同时探测三路，每路的两个目标也并发；总耗时取决于最慢的单个请求，
-# 而不是三路 × 两个目标串行相加。结果放在此时进程独占的临时目录。
+# 一轮同时探测三路（三路并行，每路内部依次回退）。结果放在此时进程独占的
+# 临时目录。
 probe_all_links() {
     local dir="/tmp/drcom_round.$$" pids="" p
     rm -rf "$dir"
@@ -1216,7 +1210,7 @@ run_daemon() {
     log "drcom v9 启动：有线 ${WAN_DEV}（账号 ${USER:-未配置}） + 5G 中继 ${WIFI_DEV}（${WIFI_ENABLED}，账号 ${WIFI_USER:-未配置}） + CPE ${CPE_DEV}；各用独立账号"
     sync_links
 
-    # 启动时立即判断已有会话，不等稳定窗口；之后每轮三路并发、每路两个目标并发。
+    # 启动时立即判断已有会话，不等稳定窗口；之后每轮三路并发、每路依次回退。
     probe_all_links
     if [ "$WAN_ONLINE" = "1" ]; then
         WAN_ACTIVE=1; WAN_FAIL=0; WAN_STREAK=0; WAN_SINCE=0; WAN_NEXT=0; WAN_BACKOFF=$LOGIN_FIRST

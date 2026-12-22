@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES_DIR = ROOT / "files"
 
 PKG_NAME = "luci-app-drcom-duallink"
-PKG_VERSION = "1.0.1"
+PKG_VERSION = "1.0.2"
 PKG_RELEASE = "1"
 PKG_ARCH = "all"
 PKG_MAINTAINER = "chiyannengnai <155827440+chiyannengnai@users.noreply.github.com>"
@@ -37,7 +37,7 @@ MODE_MAP = {
 
 CONFFILES = ["/etc/config/drcom"]
 
-DEPENDS = "luci-base, luci-compat, rpcd-mod-luci, curl, firewall4, uci"
+DEPENDS = "luci-base, luci-compat, rpcd-mod-luci, curl, ca-bundle, firewall4, uci"
 
 CREDENTIAL_FIELDS = ("username", "password", "wifi_username", "wifi_password")
 
