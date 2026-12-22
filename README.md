@@ -35,12 +35,12 @@
 
 ### 方法一：Releases 中的 IPK（推荐）
 
-1. 从 [Releases](https://github.com/chiyannengnai/openwrt-drcom-only-duallink/releases) 下载 `luci-app-drcom-duallink_1.0.2-1_all.ipk`（以及 `.sha256`）。
+1. 从 [Releases](https://github.com/chiyannengnai/openwrt-drcom-only-duallink/releases) 下载 `luci-app-drcom-duallink_1.0.3-1_all.ipk`（以及 `.sha256`）。
 2. 上传到路由器的 `/tmp/`，然后 SSH 安装：
 
 ```sh
 opkg update
-opkg install /tmp/luci-app-drcom-duallink_1.0.2-1_all.ipk
+opkg install /tmp/luci-app-drcom-duallink_1.0.3-1_all.ipk
 ```
 
 依赖：`luci-base`、`luci-compat`、`rpcd-mod-luci`、`curl`、`ca-bundle`、`firewall4`、`uci`（LuCI 常用环境基本已安装）。

@@ -96,6 +96,7 @@ STATE_SINCE=0
 PATH_MODE=""
 LAST_EVENT=""
 NOW=0
+UPNOW=0
 RULES_KEY=""
 SYNC_QUIET=0
 
@@ -132,6 +133,7 @@ CPE_ONLINE=0
 TR_LOADED=0
 TR_DIRTY=0
 TR_LAST_SAVE=0
+TR_LAST_SAVE_UP=0
 TR_SINCE=0
 TR_DAY=""
 TR_MONTH=""
@@ -207,6 +209,17 @@ setv() {
     eval "$1=\"\$2\""
 }
 
+uptime_sec() {
+    local u
+    read -r u _ < /proc/uptime 2>/dev/null
+    u=${u%%.*}
+    case "$u" in ''|*[!0-9]*) date +%s ;; *) printf '%s' "$u" ;; esac
+}
+
+date_num() {
+    printf '%s' "$1" | tr -d '-'
+}
+
 link_label() {
     case "$1" in
         WAN) printf '%s' "有线校园网" ;;
@@ -279,9 +292,9 @@ has_if_default() {
 }
 
 reset_link_state() {
-    local L="$1" ip now
+    local L="$1" ip upnow
     ip=$(getv "${L}_IP")
-    now=${NOW:-$(date +%s)}
+    upnow=${UPNOW:-$(uptime_sec)}
     setv "${L}_ONLINE" 0
     setv "${L}_ACTIVE" 0
     setv "${L}_FAIL" 0
@@ -289,7 +302,7 @@ reset_link_state() {
     setv "${L}_SINCE" 0
     setv "${L}_BACKOFF" "$LOGIN_FIRST"
     if [ -n "$ip" ]; then
-        setv "${L}_NEXT" "$((now + LOGIN_FIRST))"
+        setv "${L}_NEXT" "$((upnow + LOGIN_FIRST))"
     else
         setv "${L}_NEXT" 0
     fi
@@ -481,15 +494,21 @@ table inet drcom_lb {
             203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4
         }
     }
+    chain mark_tcp {
+        meta mark set jhash ip saddr . ip daddr . tcp sport . tcp dport mod 100
+        meta mark < $wifi_share meta mark set 1 return
+        meta mark set 0
+    }
+    chain mark_udp {
+        meta mark set jhash ip saddr . ip daddr . udp sport . udp dport mod 100
+        meta mark < $wifi_share meta mark set 1 return
+        meta mark set 0
+    }
     chain prerouting {
         type filter hook prerouting priority -145; policy accept;
         iifname "$LAN_DEV" ip daddr @skip_dst return
-        iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto tcp meta mark set jhash ip saddr . ip daddr . tcp sport . tcp dport mod 100
-        iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto tcp meta mark < $wifi_share meta mark set 1
-        iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto tcp meta mark >= $wifi_share meta mark set 0
-        iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto udp meta mark set jhash ip saddr . ip daddr . udp sport . udp dport mod 100
-        iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto udp meta mark < $wifi_share meta mark set 1
-        iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto udp meta mark >= $wifi_share meta mark set 0
+        iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto tcp jump mark_tcp
+        iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto udp jump mark_udp
     }
 }
 EOF
@@ -624,11 +643,13 @@ cleanup_policy() {
 # 绑定源地址，配合 iif lo + from IP 的规则固定走自己的表。不探测 HTTP 80：
 # 实测该校园出口会拦 80 但 HTTPS 正常，旧 HTTP 探针因此误判全部离线。
 probe_url() {
-    local src="$1" url="$2" hdr="$3" body="$4" want="$5" marker="$6" code body_len
+    local src="$1" url="$2" hdr="$3" body="$4" want="$5" marker="$6" code rc body_len
     : > "$hdr"
     : > "$body"
     code=$(curl -sS -m "$CHECK_TIMEOUT" --interface "$src" \
         -D "$hdr" -o "$body" -w '%{http_code}' "$url" 2>/dev/null)
+    rc=$?
+    PROBE_LAST_RC=$rc
     [ "$code" = "$want" ] || return 1
     if [ -n "$marker" ]; then
         grep -q "$marker" "$body" 2>/dev/null || return 1
@@ -639,17 +660,33 @@ probe_url() {
     return 0
 }
 
-# 三路各自调用 http_ok（并发），但同一路内部是回退顺序：通常第一个 204/200
-# 就成功。只有第一个目标不可用才试第二个，避免 9 个 TLS 握手同时挤在 MT7621
-# 上把 CPU/校园 AP 压垮造成误判。tag 用于隔离临时文件；并发调用时必须不同。
+# 三路各自调用 http_ok（并发），但同一路内部是回退顺序：通常第一个 200
+# 就成功。只有第一个目标不可用才试后续目标，避免 9 个 TLS 握手同时挤在 MT7621
+# 上把 CPU/校园 AP 压垮造成误判；若域名解析直接失败（例如默认路由在未认证线路
+# 导致 dnsmasq 不可用），会提前使用不经 DNS 的 223.5.5.5 HTTPS 端点兜底。
 http_ok() {
-    local src="$1" tag="${2:-default}" dir
+    local src="$1" tag="${2:-default}" dir tried_ip=0
     dir="/tmp/drcom_http.${tag}.$$"
     rm -rf "$dir"
     mkdir -p "$dir" || return 1
-    if probe_url "$src" "https://www.aliyun.com/robots.txt" "$dir/a.hdr" "$dir/a.body" 200 "User-agent:" \
-        || probe_url "$src" "https://connect.rom.miui.com/generate_204" "$dir/a.hdr" "$dir/a.body" 204 "" \
+    PROBE_LAST_RC=0
+    if probe_url "$src" "https://www.aliyun.com/robots.txt" "$dir/a.hdr" "$dir/a.body" 200 "User-agent:"; then
+        rm -rf "$dir"
+        return 0
+    fi
+    if [ "${PROBE_LAST_RC:-0}" -eq 6 ]; then
+        tried_ip=1
+        if probe_url "$src" "https://223.5.5.5/resolve?name=www.aliyun.com&type=A" "$dir/a.hdr" "$dir/a.body" 200 '"Status":0'; then
+            rm -rf "$dir"
+            return 0
+        fi
+    fi
+    if probe_url "$src" "https://connect.rom.miui.com/generate_204" "$dir/a.hdr" "$dir/a.body" 204 "" \
         || probe_url "$src" "https://www.baidu.com/robots.txt" "$dir/a.hdr" "$dir/a.body" 200 "Baiduspider"; then
+        rm -rf "$dir"
+        return 0
+    fi
+    if [ "$tried_ip" -eq 0 ] && probe_url "$src" "https://223.5.5.5/resolve?name=www.aliyun.com&type=A" "$dir/a.hdr" "$dir/a.body" 200 '"Status":0'; then
         rm -rf "$dir"
         return 0
     fi
@@ -676,7 +713,15 @@ probe_all_links() {
         ( if http_ok "$CPE_IP" cpe; then echo 1 > "$dir/cpe"; else echo 0 > "$dir/cpe"; fi ) &
         pids="$pids $!"
     fi
-    for p in $pids; do wait "$p"; done
+    for p in $pids; do
+        wait "$p"
+        if [ "$STOP" -ne 0 ]; then
+            for p in $pids; do kill "$p" 2>/dev/null; done
+            wait 2>/dev/null
+            rm -rf "$dir"
+            return 1
+        fi
+    done
 
     WAN_ONLINE=0
     [ "$(cat "$dir/wan" 2>/dev/null)" = "1" ] && WAN_ONLINE=1
@@ -736,9 +781,12 @@ safe_response() {
 verify_online() {
     local src="$1" i=0
     while [ "$i" -lt 3 ]; do
+        [ "$STOP" -ne 0 ] && return 1
         i=$((i + 1))
-        sleep 1
-        if http_ok "$src"; then
+        sleep 1 &
+        wait $!
+        [ "$STOP" -ne 0 ] && return 1
+        if http_ok "$src" verify; then
             return 0
         fi
     done
@@ -746,35 +794,35 @@ verify_online() {
 }
 
 schedule_backoff() {
-    local L="$1" b n
+    local L="$1" b upnow
     b=$(getv "${L}_BACKOFF")
     b=$((b * 2))
     if [ "$b" -gt "$LOGIN_MAX" ] || [ "$b" -le 0 ] 2>/dev/null; then
         b=$LOGIN_MAX
     fi
-    n=$(date +%s)
+    upnow=$(uptime_sec)
     setv "${L}_BACKOFF" "$b"
-    setv "${L}_NEXT" "$((n + b))"
+    setv "${L}_NEXT" "$((upnow + b))"
 }
 
 # 调用前已确认该路探测失败。返回 0 表示接口返回成功且联网验证通过。
 attempt_login() {
-    local L="$1" label now ip acct pass rc res f safe wait_s
+    local L="$1" label upnow ip acct pass rc res f safe wait_s
 
     label=$(link_label "$L")
-    now=$(date +%s)
+    upnow=$(uptime_sec)
     acct=$(link_user "$L")
     pass=$(link_pass "$L")
     ip=$(getv "${L}_IP")
 
     if [ -z "$acct" ] || [ -z "$pass" ]; then
         log "${label}：未配置账号或密码，跳过登录"
-        setv "${L}_NEXT" "$((now + 60))"
+        setv "${L}_NEXT" "$((upnow + 60))"
         return 1
     fi
     if [ -z "$ip" ]; then
         log "${label}：登录跳过，没有 IPv4 地址"
-        setv "${L}_NEXT" "$((now + 15))"
+        setv "${L}_NEXT" "$((upnow + 15))"
         return 1
     fi
     # 不先用 ping 探网关：很多校园网关不回 ICMP。是否可达直接由下面的
@@ -783,6 +831,7 @@ attempt_login() {
     res=$(portal_login "$ip" "$acct" "$pass")
     rc=$?
     NOW=$(date +%s)
+    UPNOW=$(uptime_sec)
     if [ "$rc" -ne 0 ]; then
         note "${label} 登录请求失败（curl 退出码 ${rc}）"
         schedule_backoff "$L"
@@ -793,11 +842,14 @@ attempt_login() {
         *'"result":1'*)
             log "${label} 登录接口返回成功，开始联网验证"
             if verify_online "$ip"; then
+                upnow=$(uptime_sec)
+                UPNOW=$upnow
                 note "${label} 重新登录成功，等待稳定后加入"
+                setv "${L}_ONLINE" 1
                 setv "${L}_BACKOFF" "$LOGIN_FIRST"
-                setv "${L}_NEXT" "$(( $(date +%s) + LOGIN_FIRST ))"
-                setv "${L}_STREAK" 0
-                setv "${L}_SINCE" 0
+                setv "${L}_NEXT" 0
+                setv "${L}_STREAK" 1
+                setv "${L}_SINCE" "$upnow"
                 return 0
             fi
             note "${label} 登录接口返回成功，但联网验证失败"
@@ -807,7 +859,7 @@ attempt_login() {
         *'Error code: 205'*)
             note "${label} 认证网关返回 205 忙，等待 ${COOL_205} 秒后再试"
             setv "${L}_BACKOFF" "$COOL_205"
-            setv "${L}_NEXT" "$((NOW + COOL_205))"
+            setv "${L}_NEXT" "$((UPNOW + COOL_205))"
             return 1
             ;;
         *'"result":0'*)
@@ -821,7 +873,7 @@ attempt_login() {
                 fi
                 note "${label} 账号冻结，等待 ${wait_s} 秒后再试"
                 setv "${L}_BACKOFF" "$LOGIN_FIRST"
-                setv "${L}_NEXT" "$((NOW + wait_s))"
+                setv "${L}_NEXT" "$((UPNOW + wait_s))"
             else
                 note "${label} 登录失败（返回 result:0，无冻结时间）"
                 schedule_backoff "$L"
@@ -847,6 +899,7 @@ read_net_bytes() {
 traffic_save() {
     [ "$TR_LOADED" = "1" ] || return 0
     local now="${1:-$(date +%s)}"
+    local upnow="${UPNOW:-$(uptime_sec)}"
     local tmp="${TRAFFIC_FILE}.$$"
     {
         echo "TR_SINCE=$TR_SINCE"
@@ -874,25 +927,52 @@ traffic_save() {
     chmod 600 "$tmp" 2>/dev/null
     mv "$tmp" "$TRAFFIC_FILE" || { rm -f "$tmp"; return 1; }
     TR_LAST_SAVE=$now
+    TR_LAST_SAVE_UP=$upnow
     TR_DIRTY=0
 }
 
 traffic_load() {
-    local d m
+    local d m d_num old_d_num m_num old_m_num need_save=0
     if [ -f "$TRAFFIC_FILE" ]; then
         . "$TRAFFIC_FILE" 2>/dev/null
+    else
+        need_save=1
     fi
     NOW=${NOW:-$(date +%s)}
-    [ "${TR_SINCE:-0}" -gt 0 ] 2>/dev/null || TR_SINCE=$NOW
+    UPNOW=${UPNOW:-$(uptime_sec)}
+    if ! [ "${TR_SINCE:-0}" -gt 0 ] 2>/dev/null; then
+        TR_SINCE=$NOW
+        need_save=1
+    fi
+    TR_TOT_WAN_RX=${TR_TOT_WAN_RX:-0}
+    TR_TOT_WAN_TX=${TR_TOT_WAN_TX:-0}
     TR_TOT_WIFI_RX=${TR_TOT_WIFI_RX:-0}
     TR_TOT_WIFI_TX=${TR_TOT_WIFI_TX:-0}
+    TR_TOT_CPE_RX=${TR_TOT_CPE_RX:-0}
+    TR_TOT_CPE_TX=${TR_TOT_CPE_TX:-0}
+    TR_DAY_WAN_RX=${TR_DAY_WAN_RX:-0}
+    TR_DAY_WAN_TX=${TR_DAY_WAN_TX:-0}
     TR_DAY_WIFI_RX=${TR_DAY_WIFI_RX:-0}
     TR_DAY_WIFI_TX=${TR_DAY_WIFI_TX:-0}
+    TR_DAY_CPE_RX=${TR_DAY_CPE_RX:-0}
+    TR_DAY_CPE_TX=${TR_DAY_CPE_TX:-0}
+    TR_MONTH_WAN_RX=${TR_MONTH_WAN_RX:-0}
+    TR_MONTH_WAN_TX=${TR_MONTH_WAN_TX:-0}
     TR_MONTH_WIFI_RX=${TR_MONTH_WIFI_RX:-0}
     TR_MONTH_WIFI_TX=${TR_MONTH_WIFI_TX:-0}
+    TR_MONTH_CPE_RX=${TR_MONTH_CPE_RX:-0}
+    TR_MONTH_CPE_TX=${TR_MONTH_CPE_TX:-0}
+
     d=$(date +%Y-%m-%d)
     m="${d%-*}"
-    if [ "$TR_DAY" != "$d" ]; then
+    d_num=$(date_num "$d")
+    old_d_num=$(date_num "${TR_DAY:-0}")
+    m_num=$(date_num "$m")
+    old_m_num=$(date_num "${TR_MONTH:-0}")
+
+    # 无 RTC 路由器开机未完成 NTP 校时前，系统日期可能早于已保存的 TR_DAY/TR_MONTH；
+    # 仅在当前日期推进到新一天/新月（或首次初始化）时才清零周期统计，避免误清空数据。
+    if [ -z "$TR_DAY" ] || [ "${d_num:-0}" -gt "${old_d_num:-0}" ] 2>/dev/null; then
         TR_DAY="$d"
         TR_DAY_WAN_RX=0
         TR_DAY_WAN_TX=0
@@ -900,8 +980,9 @@ traffic_load() {
         TR_DAY_WIFI_TX=0
         TR_DAY_CPE_RX=0
         TR_DAY_CPE_TX=0
+        need_save=1
     fi
-    if [ "$TR_MONTH" != "$m" ]; then
+    if [ -z "$TR_MONTH" ] || [ "${m_num:-0}" -gt "${old_m_num:-0}" ] 2>/dev/null; then
         TR_MONTH="$m"
         TR_MONTH_WAN_RX=0
         TR_MONTH_WAN_TX=0
@@ -909,6 +990,7 @@ traffic_load() {
         TR_MONTH_WIFI_TX=0
         TR_MONTH_CPE_RX=0
         TR_MONTH_CPE_TX=0
+        need_save=1
     fi
     # 以启动时网卡原始计数为基线，之后只累计增量；网卡重枚举计数归零时
     # 把新当前值当本轮新增，不重复累计之前的量。
@@ -920,16 +1002,27 @@ traffic_load() {
     RT_CPE_TX=$(read_net_bytes "$CPE_DEV" tx_bytes)
     TR_LOADED=1
     TR_DIRTY=0
-    traffic_save "$NOW"
+    TR_LAST_SAVE=$NOW
+    TR_LAST_SAVE_UP=$UPNOW
+    [ "$need_save" = "1" ] && traffic_save "$NOW"
 }
 
 traffic_update() {
-    local now d m cur delta
+    local now upnow d m d_num old_d_num m_num old_m_num cur delta
     [ "$TR_LOADED" = "1" ] || return 0
     now=${NOW:-$(date +%s)}
+    upnow=${UPNOW:-$(uptime_sec)}
+    if [ "${TR_SINCE:-0}" -lt 1577836800 ] 2>/dev/null && [ "$now" -ge 1577836800 ] 2>/dev/null; then
+        TR_SINCE=$now
+        TR_DIRTY=1
+    fi
     d=$(date +%Y-%m-%d)
     m="${d%-*}"
-    if [ "$TR_DAY" != "$d" ]; then
+    d_num=$(date_num "$d")
+    old_d_num=$(date_num "${TR_DAY:-0}")
+    m_num=$(date_num "$m")
+    old_m_num=$(date_num "${TR_MONTH:-0}")
+    if [ -z "$TR_DAY" ] || [ "${d_num:-0}" -gt "${old_d_num:-0}" ] 2>/dev/null; then
         TR_DAY="$d"
         TR_DAY_WAN_RX=0
         TR_DAY_WAN_TX=0
@@ -939,7 +1032,7 @@ traffic_update() {
         TR_DAY_CPE_TX=0
         TR_DIRTY=1
     fi
-    if [ "$TR_MONTH" != "$m" ]; then
+    if [ -z "$TR_MONTH" ] || [ "${m_num:-0}" -gt "${old_m_num:-0}" ] 2>/dev/null; then
         TR_MONTH="$m"
         TR_MONTH_WAN_RX=0
         TR_MONTH_WAN_TX=0
@@ -1019,7 +1112,7 @@ traffic_update() {
         fi
     fi
 
-    if [ "$TR_DIRTY" = "1" ] && [ $((now - TR_LAST_SAVE)) -ge "$TRAFFIC_SAVE_INTERVAL" ]; then
+    if [ "$TR_DIRTY" = "1" ] && [ $((upnow - TR_LAST_SAVE_UP)) -ge "$TRAFFIC_SAVE_INTERVAL" ]; then
         traffic_save "$now"
     fi
 }
@@ -1027,9 +1120,12 @@ traffic_update() {
 # ---------- 状态 / 单实例锁 ----------
 write_status() {
     local tmp="${STATUS_FILE}.$$"
-    local esc cls=0 nextlogin=0 cip=""
+    local esc cls=0 nextlogin=0 nextlogin_in=0 cip=""
+    local upnow wan_rem=0 wifi_rem=0 wan_next_ts=0 wifi_next_ts=0 has_next=0
     local c_tot_rx c_tot_tx c_day_rx c_day_tx c_mon_rx c_mon_tx
 
+    NOW=${NOW:-$(date +%s)}
+    upnow=${UPNOW:-$(uptime_sec)}
     esc=$(printf '%s' "$LAST_EVENT" | sed 's/\\/\\\\/g; s/"/\\"/g')
     if [ "$WAN_ACTIVE" = "1" ] || [ "$WIFI_ACTIVE" = "1" ]; then cls=1; fi
     if [ "$WAN_ACTIVE" = "1" ]; then
@@ -1037,11 +1133,29 @@ write_status() {
     elif [ "$WIFI_ACTIVE" = "1" ]; then
         cip="$WIFI_IP"
     fi
-    if [ "$WAN_ACTIVE" != "1" ] && [ "${WAN_ONLINE:-0}" = "0" ] && [ "${WAN_NEXT:-0}" -gt 0 ] 2>/dev/null; then
-        nextlogin=$WAN_NEXT
+
+    if [ "${WAN_NEXT:-0}" -gt 0 ] 2>/dev/null; then
+        wan_rem=$((WAN_NEXT - upnow))
+        [ "$wan_rem" -lt 0 ] && wan_rem=0
+        wan_next_ts=$((NOW + wan_rem))
     fi
-    if [ "$WIFI_ENABLED" = "1" ] && [ "$WIFI_ACTIVE" != "1" ] && [ "${WIFI_ONLINE:-0}" = "0" ] && [ "${WIFI_NEXT:-0}" -gt 0 ] 2>/dev/null; then
-        if [ "$nextlogin" -eq 0 ] || [ "$WIFI_NEXT" -lt "$nextlogin" ]; then nextlogin=$WIFI_NEXT; fi
+    if [ "${WIFI_NEXT:-0}" -gt 0 ] 2>/dev/null; then
+        wifi_rem=$((WIFI_NEXT - upnow))
+        [ "$wifi_rem" -lt 0 ] && wifi_rem=0
+        wifi_next_ts=$((NOW + wifi_rem))
+    fi
+
+    if [ "$WAN_ACTIVE" != "1" ] && [ "${WAN_ONLINE:-0}" = "0" ] && [ "$wan_next_ts" -gt 0 ]; then
+        has_next=1
+        nextlogin_in=$wan_rem
+        nextlogin=$wan_next_ts
+    fi
+    if [ "$WIFI_ENABLED" = "1" ] && [ "$WIFI_ACTIVE" != "1" ] && [ "${WIFI_ONLINE:-0}" = "0" ] && [ "$wifi_next_ts" -gt 0 ]; then
+        if [ "$has_next" = "0" ] || [ "$wifi_rem" -lt "$nextlogin_in" ]; then
+            has_next=1
+            nextlogin_in=$wifi_rem
+            nextlogin=$wifi_next_ts
+        fi
     fi
     c_tot_rx=$((TR_TOT_WAN_RX + TR_TOT_WIFI_RX))
     c_tot_tx=$((TR_TOT_WAN_TX + TR_TOT_WIFI_TX))
@@ -1063,10 +1177,11 @@ write_status() {
   "campus_ip": "$cip",
   "cpe_ip": "$CPE_IP",
   "next_login": ${nextlogin:-0},
+  "next_login_in": ${nextlogin_in:-0},
   "last_event": "$esc",
   "links": {
-    "wan": {"online": ${WAN_ONLINE:-0}, "active": ${WAN_ACTIVE:-0}, "ip": "$WAN_IP", "dev": "$WAN_DEV", "next_login": ${WAN_NEXT:-0}, "backoff": ${WAN_BACKOFF:-0}},
-    "wifi": {"online": ${WIFI_ONLINE:-0}, "active": ${WIFI_ACTIVE:-0}, "ip": "$WIFI_IP", "dev": "$WIFI_DEV", "next_login": ${WIFI_NEXT:-0}, "backoff": ${WIFI_BACKOFF:-0}},
+    "wan": {"online": ${WAN_ONLINE:-0}, "active": ${WAN_ACTIVE:-0}, "ip": "$WAN_IP", "dev": "$WAN_DEV", "next_login": ${wan_next_ts:-0}, "backoff": ${WAN_BACKOFF:-0}},
+    "wifi": {"online": ${WIFI_ONLINE:-0}, "active": ${WIFI_ACTIVE:-0}, "ip": "$WIFI_IP", "dev": "$WIFI_DEV", "next_login": ${wifi_next_ts:-0}, "backoff": ${WIFI_BACKOFF:-0}},
     "cpe": {"online": ${CPE_ONLINE:-0}, "ip": "$CPE_IP", "dev": "$CPE_DEV"}
   },
   "traffic": {
@@ -1129,11 +1244,11 @@ teardown() {
 
 # ---------- 单路状态更新 ----------
 update_link_state() {
-    local L="$1" label active online fail streak since now elapsed
+    local L="$1" label active online fail streak since upnow elapsed
     label=$(link_label "$L")
     active=$(getv "${L}_ACTIVE")
     online=$(getv "${L}_ONLINE")
-    now=$(date +%s)
+    upnow=${UPNOW:-$(uptime_sec)}
 
     if [ "$active" = "1" ]; then
         if [ "$online" = "1" ]; then
@@ -1152,7 +1267,7 @@ update_link_state() {
                 setv "${L}_STREAK" 0
                 setv "${L}_SINCE" 0
                 setv "${L}_BACKOFF" "$LOGIN_FIRST"
-                setv "${L}_NEXT" "$((now + LOGIN_FIRST))"
+                setv "${L}_NEXT" "$((upnow + LOGIN_FIRST))"
             fi
         fi
     else
@@ -1163,10 +1278,10 @@ update_link_state() {
             setv "${L}_STREAK" "$streak"
             since=$(getv "${L}_SINCE")
             if [ "$since" = "0" ]; then
-                since=$now
+                since=$upnow
                 setv "${L}_SINCE" "$since"
             fi
-            elapsed=$((now - since))
+            elapsed=$((upnow - since))
             if [ "$streak" -ge "$RECOVER_LIMIT" ] && [ "$elapsed" -ge "$RECOVER_HOLD" ]; then
                 log "${label} 已稳定在线（连续 ${streak} 次，约 ${elapsed} 秒），重新加入"
                 setv "${L}_ACTIVE" 1
@@ -1203,6 +1318,7 @@ run_daemon() {
     PATH_MODE=""
     SYNC_QUIET=0
     NOW=$(date +%s)
+    UPNOW=$(uptime_sec)
     STATE="none"
     STATE_SINCE=$NOW
     LAST_EVENT="守护进程已启动"
@@ -1212,6 +1328,7 @@ run_daemon() {
 
     # 启动时立即判断已有会话，不等稳定窗口；之后每轮三路并发、每路依次回退。
     probe_all_links
+    [ "$STOP" -ne 0 ] && return 0
     if [ "$WAN_ONLINE" = "1" ]; then
         WAN_ACTIVE=1; WAN_FAIL=0; WAN_STREAK=0; WAN_SINCE=0; WAN_NEXT=0; WAN_BACKOFF=$LOGIN_FIRST
     fi
@@ -1221,17 +1338,20 @@ run_daemon() {
     [ "$WAN_IP" = "" ] || [ "$WAN_ONLINE" = "1" ] || log "启动时 ${WAN_IP} 探测未通过，稍后尝试重新登录"
     [ "$WIFI_ENABLED" != "1" ] || [ "$WIFI_IP" = "" ] || [ "$WIFI_ONLINE" = "1" ] || log "启动时 ${WIFI_IP} 探测未通过，稍后尝试重新登录"
     NOW=$(date +%s)
+    UPNOW=$(uptime_sec)
     log "启动探测：有线=${WAN_ONLINE} 5G 中继=${WIFI_ONLINE} CPE=${CPE_ONLINE}"
     apply_mode
     NOW=$(date +%s)
+    UPNOW=$(uptime_sec)
     write_status
 
     while [ "$STOP" -eq 0 ]; do
         NOW=$(date +%s)
+        UPNOW=$(uptime_sec)
         sync_links
         traffic_update
 
-        probe_all_links
+        probe_all_links || break
         [ "$STOP" -ne 0 ] && break
 
         update_link_state WAN
@@ -1241,21 +1361,28 @@ run_daemon() {
             WIFI_ACTIVE=0; WIFI_ONLINE=0; WIFI_FAIL=0; WIFI_STREAK=0; WIFI_SINCE=0; WIFI_NEXT=0
         fi
 
+        # 状态一旦变化（如掉线移出或稳定恢复），立即切换出口路由，
+        # 避免后续同步登录/联网验证超时阻塞主路径切换。
         NOW=$(date +%s)
-        if [ "$WAN_ACTIVE" != "1" ] && [ -n "$WAN_IP" ] && [ "$WAN_ONLINE" != "1" ] && [ "$NOW" -ge "$WAN_NEXT" ]; then
-            attempt_login WAN
-        fi
-        [ "$STOP" -ne 0 ] && break
-        NOW=$(date +%s)
-        if [ "$WIFI_ENABLED" = "1" ] && [ "$WIFI_ACTIVE" != "1" ] && [ -n "$WIFI_IP" ] && [ "$WIFI_ONLINE" != "1" ] && [ "$NOW" -ge "$WIFI_NEXT" ]; then
-            attempt_login WIFI
-        fi
+        UPNOW=$(uptime_sec)
+        apply_mode
+        write_status
         [ "$STOP" -ne 0 ] && break
 
-        NOW=$(date +%s)
-        apply_mode
-        NOW=$(date +%s)
-        write_status
+        if [ "$WAN_ACTIVE" != "1" ] && [ -n "$WAN_IP" ] && [ "$WAN_ONLINE" != "1" ] && [ "$UPNOW" -ge "$WAN_NEXT" ]; then
+            attempt_login WAN
+            [ "$STOP" -ne 0 ] && break
+            NOW=$(date +%s)
+            UPNOW=$(uptime_sec)
+            write_status
+        fi
+        if [ "$WIFI_ENABLED" = "1" ] && [ "$WIFI_ACTIVE" != "1" ] && [ -n "$WIFI_IP" ] && [ "$WIFI_ONLINE" != "1" ] && [ "$UPNOW" -ge "$WIFI_NEXT" ]; then
+            attempt_login WIFI
+            [ "$STOP" -ne 0 ] && break
+            NOW=$(date +%s)
+            UPNOW=$(uptime_sec)
+            write_status
+        fi
         [ "$STOP" -ne 0 ] && break
 
         sleep "$LOOP_SLEEP" &

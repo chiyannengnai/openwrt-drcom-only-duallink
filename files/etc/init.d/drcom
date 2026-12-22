@@ -17,6 +17,7 @@ start_service() {
     procd_open_instance drcom
     procd_set_param command /bin/sh "$APP" daemon
     procd_set_param respawn 3600 5 0
+    procd_set_param term_timeout 15
     procd_set_param stdout 0
     procd_set_param stderr 0
     procd_close_instance
@@ -34,7 +35,15 @@ reload_service() {
 }
 
 service_stopped() {
-    # 兜底：即使进程被强制结束，也把本脚本加的规则/路由清掉
+    # 等正常退出中的旧守护进程完成 teardown，避免与兜底 cleanup 重叠；
+    # 若进程已被强制杀死，则立即清理残留规则/路由。
+    local i=0 oldpid
+    while [ -d "$LOCK" ] && [ "$i" -lt 15 ]; do
+        oldpid=$(cat "$LOCK/pid" 2>/dev/null)
+        [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null || break
+        sleep 1
+        i=$((i + 1))
+    done
     /bin/sh "$APP" cleanup >/dev/null 2>&1
 }
 

@@ -35,9 +35,15 @@ uci set network.wwan.metric='40'
 uci set network.wwan.peerdns='1'
 uci set network.wwan.defaultroute='1'
 
+# 把 wwan 加入防火墙 wan 区域（开启 NAT 伪装并允许 lan 转发到 wwan）
+# 请先用 uci show firewall | grep "=zone" 确认 wan 区域是否为 @zone[1]
+uci add_list firewall.@zone[1].network='wwan'
+
 # 原 AP 保持自己的 network=lan、mode=ap、SSID/密码不变
 uci commit wireless
 uci commit network
+uci commit firewall
+/etc/init.d/firewall reload
 wifi reload
 ```
 
@@ -63,6 +69,7 @@ uci commit drcom
 注意：
 
 - `wifi_username` 与有线账号**最好不同**；同一 Dr.COM 账号在两路同时登录，很多学校会互相踢下线。
+- 务必确认 `wwan` 已加入防火墙的 `wan` 区域并开启 NAT 伪装（Masquerading），否则路由器本机探测与登录会显示正常，但局域网客户端分流到 `phy1-sta0` 的流量会无法上网。
 - 如果你的 STA 还处于“已关联但未获 IP”的状态，先检查 DHCP 和无线信号再看 `drcom.log`；插件不会帮你修无线。
 - 不想用中继时，页面关闭“启用 5G 中继校园网线路”即可（`wifi_enabled=0`），不用动无线配置。
 - 没有 USB CPE 时保留默认 `cpe_device='usb0'` 即可；`usb0` 不存在时 CPE 探测失败会自动跳过，不影响双校园线/单线逻辑。

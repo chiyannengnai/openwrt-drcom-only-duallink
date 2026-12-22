@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES_DIR = ROOT / "files"
 
 PKG_NAME = "luci-app-drcom-duallink"
-PKG_VERSION = "1.0.2"
+PKG_VERSION = "1.0.3"
 PKG_RELEASE = "1"
 PKG_ARCH = "all"
 PKG_MAINTAINER = "chiyannengnai <155827440+chiyannengnai@users.noreply.github.com>"
@@ -117,6 +117,7 @@ Description: Dr.COM-only dual-link campus guard with LuCI.
         "#!/bin/sh\n"
         "[ -n \"${IPKG_INSTROOT:-}\" ] && exit 0\n"
         "[ -x /etc/init.d/drcom ] && /etc/init.d/drcom enable\n"
+        "[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1\n"
         "rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* 2>/dev/null\n"
         "exit 0\n"
     )

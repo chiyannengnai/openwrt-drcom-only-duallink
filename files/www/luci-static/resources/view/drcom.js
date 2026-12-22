@@ -210,10 +210,17 @@ function refreshStatus() {
 			setText('drcom-status-event', safeText(st.last_event));
 			setText('drcom-status-updated', fmtLocal(st.updated));
 
-			var now = Math.floor(Date.now() / 1000);
-			if (st.next_login && st.next_login > now)
-				setText('drcom-status-nextlogin', _('约') + ' ' + (st.next_login - now) + ' ' + _('秒后'));
-			else if (st.next_login && st.next_login <= now)
+			var rem = null;
+			if (typeof st.next_login_in === 'number' && isFinite(st.next_login_in))
+				rem = st.next_login_in;
+			else if (st.next_login && st.updated)
+				rem = st.next_login - st.updated;
+			else if (st.next_login)
+				rem = st.next_login - Math.floor(Date.now() / 1000);
+
+			if (rem !== null && rem > 0)
+				setText('drcom-status-nextlogin', _('约') + ' ' + rem + ' ' + _('秒后'));
+			else if (st.next_login)
 				setText('drcom-status-nextlogin', _('即将进行'));
 			else
 				setText('drcom-status-nextlogin', '—');
@@ -250,7 +257,7 @@ function trafficRow(title, id) {
 	]);
 }
 
-function addStatusSection(m) {
+function addStatusSection(m, wanDev, wifiDev, cpeDev) {
 	var s = m.section(form.TypedSection);
 	s.anonymous = true;
 	s.render = function() {
@@ -261,9 +268,9 @@ function addStatusSection(m) {
 				statusRow(_('服务状态'), 'drcom-status-running'),
 				statusRow(_('当前线路'), 'drcom-status-state'),
 				statusRow(_('新连接分流比例'), 'drcom-status-share'),
-				statusRow(_('有线校园网（wan）'), 'drcom-status-wan'),
-				statusRow(_('5G 中继校园网（phy1-sta0）'), 'drcom-status-wifi'),
-				statusRow(_('CPE 探测（usb0）'), 'drcom-status-cpe'),
+				statusRow(_('有线校园网（' + wanDev + '）'), 'drcom-status-wan'),
+				statusRow(_('5G 中继校园网（' + wifiDev + '）'), 'drcom-status-wifi'),
+				statusRow(_('CPE 探测（' + cpeDev + '）'), 'drcom-status-cpe'),
 				statusRow(_('最近事件'), 'drcom-status-event'),
 				statusRow(_('下次登录尝试'), 'drcom-status-nextlogin'),
 				statusRow(_('状态更新时间'), 'drcom-status-updated'),
@@ -278,9 +285,9 @@ function addStatusSection(m) {
 			]),
 			E('div', { 'class': 'cbi-section', 'id': 'drcom-traffic-panel' }, [
 				E('h3', {}, _('流量统计')),
-				trafficRow(_('有线校园网（wan）'), 'drcom-traffic-wan'),
-				trafficRow(_('5G 中继校园网（phy1-sta0）'), 'drcom-traffic-wifi'),
-				trafficRow(_('CPE（usb0）'), 'drcom-traffic-cpe'),
+				trafficRow(_('有线校园网（' + wanDev + '）'), 'drcom-traffic-wan'),
+				trafficRow(_('5G 中继校园网（' + wifiDev + '）'), 'drcom-traffic-wifi'),
+				trafficRow(_('CPE（' + cpeDev + '）'), 'drcom-traffic-cpe'),
 				statusRow(_('统计周期'), 'drcom-traffic-period'),
 				statusRow(_('统计起始'), 'drcom-traffic-since'),
 				E('div', { 'class': 'cbi-value' }, [
@@ -346,7 +353,10 @@ return view.extend({
 		o.value('90', _('90% 有线 / 10% 5G 中继（推荐）'));
 		o.description = _('按每条新连接的哈希分到两条线：例如 90% 走 100M 有线、10% 走 5G 中继。比例越高，单连接越常走有线。只影响双线同时在线时的 IPv4 TCP/UDP 连接；保存并应用后自动生效。');
 
-		addStatusSection(m);
+		var wanDev = uci.get('drcom', 'main', 'wan_device') || 'wan';
+		var wifiDev = uci.get('drcom', 'main', 'wifi_device') || 'phy1-sta0';
+		var cpeDev = uci.get('drcom', 'main', 'cpe_device') || 'usb0';
+		addStatusSection(m, wanDev, wifiDev, cpeDev);
 
 		return m.render();
 	}
