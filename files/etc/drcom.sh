@@ -16,7 +16,8 @@
 #       cpe   -> metric10 via CPE
 #       none  -> 不加覆盖
 #   - 每轮三路并发；每路依次尝试三个 HTTPS 目标（单个 4 秒超时，成功即停，
-#     不做 HTTP 80 探测，有些校园出口会拦 80）；三路共三个并发 TLS 连接，
+#     不做 HTTP 80 探测，有些校园出口会拦 80）；DNS 失败或三个域名目标都未成功
+#     时，再用不经 DNS 的 223.5.5.5 HTTPS 状态页兜底；三路共三个并发 TLS 连接，
 #     不用九个同时握手，避免把 MT7621 的 CPU/校园 AP 压到探针超时。
 #     任何一路连续 2 次探测失败就移出，只有另一条校园线可用就单线，两条
 #     都不可用才用 CPE。
@@ -96,7 +97,8 @@ STATE_SINCE=0
 PATH_MODE=""
 LAST_EVENT=""
 NOW=0
-UPNOW=0
+# 空串表示未刷新，用到时由 ${UPNOW:-$(uptime_sec)} 按需取；主循环里每轮会刷新。
+UPNOW=""
 RULES_KEY=""
 SYNC_QUIET=0
 
@@ -642,6 +644,8 @@ cleanup_policy() {
 # HTTPS 校验证书，门户劫持页或坏证书不会得到 200。每个请求用 --interface
 # 绑定源地址，配合 iif lo + from IP 的规则固定走自己的表。不探测 HTTP 80：
 # 实测该校园出口会拦 80 但 HTTPS 正常，旧 HTTP 探针因此误判全部离线。
+# DNS 解析失败（curl rc=6）或三个域名目标都未成功时，用不经 DNS 的
+# https://223.5.5.5/resolve?name=www.aliyun.com&type=A（200 且含 "Status":0）兜底。
 probe_url() {
     local src="$1" url="$2" hdr="$3" body="$4" want="$5" marker="$6" code rc body_len
     : > "$hdr"
