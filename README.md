@@ -185,6 +185,7 @@ nft list table inet drcom_lb
 - **状态 `bond` 但速度不叠加**：插件按**连接**分流，单连接永远走一条线；两条线的套餐上限、信号速率也各自受限。作者环境中 8 条连接总共只有约 90 Mbps（有线 69–84、5G 中继约 10–11 Mbps），不是 200 Mbps，详见 [已知限制](#已知限制)。
 - **单路掉线后恢复很慢**：正常就是要连续探测 + 20 秒稳定，避免校园网关抖一下就提前切回。
 - **用了 UA2F 后 HTTP 不分流**：若启用 UA2F，需要关闭 fw4 的 flow offloading，否则转发流量会绕过 UA2F；分流失效方面本插件已不再依赖 ct mark。关闭 offload 会增加 CPU 软转发负载。
+- **用了 UA2F 4.10.2 时 HTTP 80 突然全部超时**：UA2F 4.10.2 的 conntrack 重试路径新建 NFQUEUE 时漏了 `NFQNL_COPY_PACKET`；在清空 conntrack 等情况下触发后，内核会把 HTTP 80 包排队但不送给用户态，表现为连接超时，而 HTTPS 正常。`/proc/net/netfilter/nfnetlink_queue` 第 4 列会从 `2` 变成 `0`；重启 UA2F 可临时恢复。本仓库不包含 UA2F；长期使用时请给 UA2F 打上恢复 copy packet 参数的补丁，并可用定时检查该列为 `0` 后重启 UA2F 的 watchdog 兜底。
 - **想关闭 5G 中继但保留无线连接**：页面取消“启用 5G 中继校园网线路”（`wifi_enabled=0`）后，`phy1-sta0` 仍可保持关联，只是不参与校园网分流/登录。
 - **完全停用**：页面取消“启用自动切换与双线均衡”，或
 
