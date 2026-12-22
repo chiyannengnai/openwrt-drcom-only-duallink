@@ -15,8 +15,9 @@
 #       wifi  -> metric10 via 5G 中继
 #       cpe   -> metric10 via CPE
 #       none  -> 不加覆盖
-#   - 任何一路连续 2 次探测失败就立刻移出；只有另一条校园线可用就单线，
-#     两条都不可用才用 CPE。掉线那一路按 10s 起步退避重新登录；
+#   - 每轮三路并发、每路两个目标并发（单个 2 秒超时）；任何一路连续 2 次
+#     探测失败就移出，只有另一条校园线可用就单线，两条都不可用才用 CPE。
+#     掉线那一路按 10s 起步退避重新登录；
 #     接口返回成功且联网验证后，还要连续 2 次探测成功并稳定 20 秒才重新加入。
 #   - 有线探针: pref190 + from WAN_IP to 223.5.5.5/223.6.6.6 lookup 100
 #     中继探针: pref191 + lookup 101；CPE 探针: pref192 + lookup 91
@@ -24,8 +25,9 @@
 #   - bond 时 pref170 fwmark 0x1 lookup 101，nft 在 prerouting 对来自
 #     br-lan 的 IPv4 TCP/UDP 按五元组 jhash 对 100 取模：落在 wan_share %
 #     内写 meta mark 0（走有线），其余写 1（走 5G 中继），同一连接稳定；
-#     不用 ct mark，避免被 UA2F 的 HTTP 标记覆盖。pref150 让 192.168.0.0/16
-#     回 main，避免局域网访问 CPE 后台被分流。
+#     回环、私网、链路本地、组播/广播及保留/测试网段会在打标前直接 return，
+#     留在 main 表，不会被送入 5G 中继。不用 ct mark，避免被 UA2F 的 HTTP
+#     标记覆盖；pref150 另外把 192.168.0.0/16 留给 main。
 #   - 流量统计按 wan / phy1-sta0 / usb0 网卡收发的字节累计；分今日、本月、
 #     累计；保存在 /etc/drcom_traffic.db（兼容 v8 数据，新增 WIFI 字段）。
 #   - 不使用 mwan3、不重拨 WAN、不改 netifd 的动态路由和防火墙 offload 设置。
@@ -56,7 +58,7 @@ PREF_WIFI_PORTAL=196
 ACTIVE_METRIC=10
 LAN_GUARD="192.168.0.0/16"
 PROBE_IPS="223.5.5.5 223.6.6.6"
-CHECK_TIMEOUT=1
+CHECK_TIMEOUT=2
 LOOP_SLEEP=2
 TRAFFIC_SAVE_INTERVAL=300
 FAIL_LIMIT=2
@@ -65,8 +67,6 @@ RECOVER_HOLD=20
 LOGIN_FIRST=10
 LOGIN_MAX=180
 COOL_205=45
-CHECK_BODY="/tmp/drcom_check_body.$$"
-CHECK_HDR="/tmp/drcom_check_hdr.$$"
 
 # 默认值；load_config 会从 UCI 覆盖
 ENABLED=1
@@ -246,26 +246,34 @@ get_if_cidr() {
 }
 
 get_if_gw() {
-    ip -4 route show default 2>/dev/null | awk -v dev="$1" '
+    # 不把本脚本自己加的 metric10 默认路由当成上游网关；网关变化时 netifd
+    # 的新默认路由才是判断依据。
+    ip -4 route show default 2>/dev/null | awk -v dev="$1" -v own="$ACTIVE_METRIC" '
         {
             via = "";
             found = 0;
+            metric = "";
             for (i = 1; i <= NF; i++) {
                 if ($i == "via") via = $(i+1);
                 if ($i == "dev" && $(i+1) == dev) found = 1;
+                if ($i == "metric") metric = $(i+1);
             }
-            if (found && via != "") { print via; exit }
+            if (found && via != "" && metric != own) { print via; exit }
         }'
 }
 
 has_if_default() {
-    ip -4 route show default 2>/dev/null | awk -v dev="$1" '
+    ip -4 route show default 2>/dev/null | awk -v dev="$1" -v own="$ACTIVE_METRIC" '
         {
+            found = 0;
+            metric = "";
             for (i = 1; i <= NF; i++) {
                 if ($i == "dev" && $(i+1) == dev) found = 1;
+                if ($i == "metric") metric = $(i+1);
             }
+            if (found && metric != own) seen = 1;
         }
-        END { exit !found }'
+        END { exit !seen }'
 }
 
 reset_link_state() {
@@ -476,8 +484,19 @@ install_bond_nft() {
     local wifi_share=$((100 - WAN_SHARE))
     nft -f - <<EOF
 table inet drcom_lb {
+    set skip_dst {
+        type ipv4_addr
+        flags interval
+        elements = {
+            0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+            169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24,
+            192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24,
+            203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4
+        }
+    }
     chain prerouting {
         type filter hook prerouting priority -145; policy accept;
+        iifname "$LAN_DEV" ip daddr @skip_dst return
         iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto tcp meta mark set jhash ip saddr . ip daddr . tcp sport . tcp dport mod 100
         iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto tcp meta mark < $wifi_share meta mark set 1
         iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto tcp meta mark >= $wifi_share meta mark set 0
@@ -523,6 +542,13 @@ apply_mode() {
             log "检测到双线均衡规则丢失，正在重建"
             PATH_MODE=""
         else
+            # IP 没变但上游网关变了时，main 表的 metric10 默认路由仍是旧网关。
+            # 模式虽然没变，也要用本轮 sync_links 取到的最新网关重新核对。
+            case "$new" in
+                bond|wan) add_active_route WAN || log "刷新主表 metric10 出口路由失败，等待线路状态更新" ;;
+                wifi) add_active_route WIFI || log "刷新主表 metric10 出口路由失败，等待线路状态更新" ;;
+                cpe) add_active_route CPE || log "刷新主表 metric10 出口路由失败，等待线路状态更新" ;;
+            esac
             return 0
         fi
     fi
@@ -604,36 +630,79 @@ cleanup_policy() {
 
 # ---------- 健康检查（纯 IP，不依赖 DNS） ----------
 # 只信任 223.5.5.5 / 223.6.6.6 的 404 + text/plain + nosniff + 恰好 1 字节
-# 换行的响应。上游是否有点小抖动最多影响短暂切换，校园网恢复后连续 2 次 +
-# 稳定 20 秒才会回到负载均衡。不要加入不在探测规则里的备用 URL（v8 教训：
-# 落到主表会经 CPE 得到“假在线”）。
-http_ok() {
-    local src="$1"
-    local code url body_len
-
-    for url in "http://223.5.5.5/" "http://223.6.6.6/"; do
-        : > "$CHECK_BODY"
-        : > "$CHECK_HDR"
-        code=$(curl -sS -m "$CHECK_TIMEOUT" --interface "$src" \
-            -D "$CHECK_HDR" -o "$CHECK_BODY" -w '%{http_code}' "$url" 2>/dev/null)
-        body_len=$(wc -c < "$CHECK_BODY" 2>/dev/null | tr -d ' ')
-        if [ "$code" = "404" ] && [ "$body_len" = "1" ] \
-            && grep -qi '^content-type:[[:space:]]*text/plain' "$CHECK_HDR" \
-            && grep -qi '^x-content-type-options:[[:space:]]*nosniff' "$CHECK_HDR"; then
-            return 0
-        fi
-    done
+# 换行的响应。每个请求都绑定探测源地址；两个目标并发，成功一个即可，避免
+# 一个慢请求阻塞另一个。不要加入不在探测规则里的备用 URL（v8 教训：落到
+# 主表会经 CPE 得到“假在线”）。
+probe_url() {
+    local src="$1" url="$2" hdr="$3" body="$4" code body_len
+    : > "$hdr"
+    : > "$body"
+    code=$(curl -sS -m "$CHECK_TIMEOUT" --interface "$src" \
+        -D "$hdr" -o "$body" -w '%{http_code}' "$url" 2>/dev/null)
+    body_len=$(wc -c < "$body" 2>/dev/null | tr -d ' ')
+    if [ "$code" = "404" ] && [ "$body_len" = "1" ] \
+        && grep -qi '^content-type:[[:space:]]*text/plain' "$hdr" \
+        && grep -qi '^x-content-type-options:[[:space:]]*nosniff' "$hdr"; then
+        return 0
+    fi
     return 1
+}
+
+# 同一路的两个目标并发，任一通过即在线。tag 用于隔离临时文件；并发调用
+# http_ok 时必须传不同的 tag。
+http_ok() {
+    local src="$1" tag="${2:-default}" dir p1 p2 rc1 rc2
+    dir="/tmp/drcom_http.${tag}.$$"
+    rm -rf "$dir"
+    mkdir -p "$dir" || return 1
+    probe_url "$src" "http://223.5.5.5/" "$dir/a.hdr" "$dir/a.body" & p1=$!
+    probe_url "$src" "http://223.6.6.6/" "$dir/b.hdr" "$dir/b.body" & p2=$!
+    wait "$p1"; rc1=$?
+    wait "$p2"; rc2=$?
+    rm -rf "$dir"
+    [ "$rc1" -eq 0 ] || [ "$rc2" -eq 0 ]
+}
+
+# 一轮同时探测三路，每路的两个目标也并发；总耗时取决于最慢的单个请求，
+# 而不是三路 × 两个目标串行相加。结果放在此时进程独占的临时目录。
+probe_all_links() {
+    local dir="/tmp/drcom_round.$$" pids="" p
+    rm -rf "$dir"
+    mkdir -p "$dir" || return 1
+
+    if [ -n "$WAN_IP" ]; then
+        ( if http_ok "$WAN_IP" wan; then echo 1 > "$dir/wan"; else echo 0 > "$dir/wan"; fi ) &
+        pids="$pids $!"
+    fi
+    if [ "$WIFI_ENABLED" = "1" ] && [ -n "$WIFI_IP" ]; then
+        ( if http_ok "$WIFI_IP" wifi; then echo 1 > "$dir/wifi"; else echo 0 > "$dir/wifi"; fi ) &
+        pids="$pids $!"
+    fi
+    if [ -n "$CPE_IP" ]; then
+        ( if http_ok "$CPE_IP" cpe; then echo 1 > "$dir/cpe"; else echo 0 > "$dir/cpe"; fi ) &
+        pids="$pids $!"
+    fi
+    for p in $pids; do wait "$p"; done
+
+    WAN_ONLINE=0
+    [ "$(cat "$dir/wan" 2>/dev/null)" = "1" ] && WAN_ONLINE=1
+    WIFI_ONLINE=0
+    [ "$(cat "$dir/wifi" 2>/dev/null)" = "1" ] && WIFI_ONLINE=1
+    CPE_ONLINE=0
+    [ "$(cat "$dir/cpe" 2>/dev/null)" = "1" ] && CPE_ONLINE=1
+    rm -rf "$dir"
+    return 0
 }
 
 # ---------- 认证 ----------
 portal_login() {
     local src="$1" user="$2" pass="$3" v
     v=$(date +%s | tail -c 5)
-    curl -sS -m 10 --interface "$src" -A "$HTTP_UA" -G \
+    # 密码只经管道从标准输入交给 curl（upass@-），不出现在进程命令行。
+    printf '%s' "$pass" | curl -sS --connect-timeout 3 -m 10 --interface "$src" -A "$HTTP_UA" -G \
         --data-urlencode "callback=dr1003" \
         --data-urlencode "DDDDD=${user}" \
-        --data-urlencode "upass=${pass}" \
+        --data-urlencode "upass@-" \
         --data-urlencode "0MKKey=123456" \
         --data-urlencode "R1=$R1" \
         --data-urlencode "R2=$R2" \
@@ -652,10 +721,10 @@ portal_login() {
 portal_logout() {
     local src="$1" user="$2" pass="$3" v
     v=$(date +%s | tail -c 5)
-    curl -sS -m 5 --interface "$src" -A "$HTTP_UA" -G \
+    printf '%s' "$pass" | curl -sS --connect-timeout 3 -m 5 --interface "$src" -A "$HTTP_UA" -G \
         --data-urlencode "callback=dr1003" \
         --data-urlencode "DDDDD=${user}" \
-        --data-urlencode "upass=${pass}" \
+        --data-urlencode "upass@-" \
         --data-urlencode "0MKKey=123456" \
         --data-urlencode "v=$v" \
         --data-urlencode "lang=zh" \
@@ -714,12 +783,8 @@ attempt_login() {
         setv "${L}_NEXT" "$((now + 15))"
         return 1
     fi
-    if ! ping -I "$ip" -c 1 -W 1 "$SRV" >/dev/null 2>&1; then
-        log "${label}：登录跳过，认证网关 ${SRV} 不可达"
-        setv "${L}_NEXT" "$((now + 10))"
-        return 1
-    fi
-
+    # 不先用 ping 探网关：很多校园网关不回 ICMP。是否可达直接由下面的
+    # HTTP 认证请求判断，失败会按 curl 退出码进入退避。
     log "${label}：尝试登录（账号 ${acct}）"
     res=$(portal_login "$ip" "$acct" "$pass")
     rc=$?
@@ -1064,7 +1129,7 @@ acquire_lock() {
 teardown() {
     traffic_save "$(date +%s)" 2>/dev/null
     cleanup_policy
-    rm -f "$CHECK_BODY" "$CHECK_HDR"
+    rm -rf "/tmp/drcom_round.$$" /tmp/drcom_http.*.$$ 2>/dev/null
     rm -rf "$LOCK"
 }
 
@@ -1138,7 +1203,7 @@ run_daemon() {
     trap 'teardown' EXIT
     trap 'STOP=1' TERM INT
 
-    rm -f "$CHECK_BODY" "$CHECK_HDR"
+    rm -rf "/tmp/drcom_round.$$" /tmp/drcom_http.*.$$ 2>/dev/null
     cleanup_policy
     reset_all_link_state
     PATH_MODE=""
@@ -1151,16 +1216,16 @@ run_daemon() {
     log "drcom v9 启动：有线 ${WAN_DEV}（账号 ${USER:-未配置}） + 5G 中继 ${WIFI_DEV}（${WIFI_ENABLED}，账号 ${WIFI_USER:-未配置}） + CPE ${CPE_DEV}；各用独立账号"
     sync_links
 
-    # 启动时立即判断已有会话，不等稳定窗口；之后每 2 秒探测。
-    if [ -n "$WAN_IP" ] && http_ok "$WAN_IP"; then
-        WAN_ONLINE=1; WAN_ACTIVE=1; WAN_FAIL=0; WAN_STREAK=0; WAN_SINCE=0; WAN_NEXT=0; WAN_BACKOFF=$LOGIN_FIRST
+    # 启动时立即判断已有会话，不等稳定窗口；之后每轮三路并发、每路两个目标并发。
+    probe_all_links
+    if [ "$WAN_ONLINE" = "1" ]; then
+        WAN_ACTIVE=1; WAN_FAIL=0; WAN_STREAK=0; WAN_SINCE=0; WAN_NEXT=0; WAN_BACKOFF=$LOGIN_FIRST
     fi
-    if [ "$WIFI_ENABLED" = "1" ] && [ -n "$WIFI_IP" ] && http_ok "$WIFI_IP"; then
-        WIFI_ONLINE=1; WIFI_ACTIVE=1; WIFI_FAIL=0; WIFI_STREAK=0; WIFI_SINCE=0; WIFI_NEXT=0; WIFI_BACKOFF=$LOGIN_FIRST
+    if [ "$WIFI_ENABLED" = "1" ] && [ "$WIFI_ONLINE" = "1" ]; then
+        WIFI_ACTIVE=1; WIFI_FAIL=0; WIFI_STREAK=0; WIFI_SINCE=0; WIFI_NEXT=0; WIFI_BACKOFF=$LOGIN_FIRST
     fi
     [ "$WAN_IP" = "" ] || [ "$WAN_ONLINE" = "1" ] || log "启动时 ${WAN_IP} 探测未通过，稍后尝试重新登录"
     [ "$WIFI_ENABLED" != "1" ] || [ "$WIFI_IP" = "" ] || [ "$WIFI_ONLINE" = "1" ] || log "启动时 ${WIFI_IP} 探测未通过，稍后尝试重新登录"
-    if [ -n "$CPE_IP" ] && http_ok "$CPE_IP"; then CPE_ONLINE=1; fi
     NOW=$(date +%s)
     log "启动探测：有线=${WAN_ONLINE} 5G 中继=${WIFI_ONLINE} CPE=${CPE_ONLINE}"
     apply_mode
@@ -1172,16 +1237,7 @@ run_daemon() {
         sync_links
         traffic_update
 
-        WAN_ONLINE=0
-        if [ -n "$WAN_IP" ] && http_ok "$WAN_IP"; then WAN_ONLINE=1; fi
-        [ "$STOP" -ne 0 ] && break
-
-        WIFI_ONLINE=0
-        if [ "$WIFI_ENABLED" = "1" ] && [ -n "$WIFI_IP" ] && http_ok "$WIFI_IP"; then WIFI_ONLINE=1; fi
-        [ "$STOP" -ne 0 ] && break
-
-        CPE_ONLINE=0
-        if [ -n "$CPE_IP" ] && http_ok "$CPE_IP"; then CPE_ONLINE=1; fi
+        probe_all_links
         [ "$STOP" -ne 0 ] && break
 
         update_link_state WAN
@@ -1241,19 +1297,20 @@ do_check() {
     SYNC_QUIET=1
     NOW=$(date +%s)
     sync_links
-    if [ -n "$WAN_IP" ] && http_ok "$WAN_IP"; then
+    probe_all_links
+    if [ -n "$WAN_IP" ] && [ "$WAN_ONLINE" = "1" ]; then
         echo "有线校园网（${WAN_DEV}）在线  ip=${WAN_IP} gw=${WAN_GW:-none}"
     else
         echo "有线校园网（${WAN_DEV}）离线  ip=${WAN_IP:-none} gw=${WAN_GW:-none}"
     fi
     if [ "$WIFI_ENABLED" != "1" ]; then
         echo "5G 中继校园网（${WIFI_DEV}）未启用  ip=${WIFI_IP:-none}"
-    elif [ -n "$WIFI_IP" ] && http_ok "$WIFI_IP"; then
+    elif [ -n "$WIFI_IP" ] && [ "$WIFI_ONLINE" = "1" ]; then
         echo "5G 中继校园网（${WIFI_DEV}）在线  ip=${WIFI_IP} gw=${WIFI_GW:-none}"
     else
         echo "5G 中继校园网（${WIFI_DEV}）离线  ip=${WIFI_IP:-none} gw=${WIFI_GW:-none}"
     fi
-    if [ -n "$CPE_IP" ] && http_ok "$CPE_IP"; then
+    if [ -n "$CPE_IP" ] && [ "$CPE_ONLINE" = "1" ]; then
         echo "CPE（${CPE_DEV}）在线  ip=${CPE_IP} gw=${CPE_GW:-none}"
     else
         echo "CPE（${CPE_DEV}）离线  ip=${CPE_IP:-none} gw=${CPE_GW:-none}"
@@ -1269,7 +1326,6 @@ do_check() {
     nft list table inet drcom_lb 2>/dev/null | sed 's/^/  /' || true
     echo "default routes:"
     ip route show default 2>/dev/null | sed 's/^/  /'
-    rm -f "$CHECK_BODY" "$CHECK_HDR"
 }
 
 do_cleanup() {

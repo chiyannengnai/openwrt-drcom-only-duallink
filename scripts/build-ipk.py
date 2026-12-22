@@ -12,6 +12,7 @@ import gzip
 import hashlib
 import io
 import os
+import shlex
 import sys
 import tarfile
 from pathlib import Path
@@ -20,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES_DIR = ROOT / "files"
 
 PKG_NAME = "luci-app-drcom-duallink"
-PKG_VERSION = "1.0.0"
+PKG_VERSION = "1.0.1"
 PKG_RELEASE = "1"
 PKG_ARCH = "all"
 PKG_MAINTAINER = "chiyannengnai <155827440+chiyannengnai@users.noreply.github.com>"
@@ -37,6 +38,8 @@ MODE_MAP = {
 CONFFILES = ["/etc/config/drcom"]
 
 DEPENDS = "luci-base, luci-compat, rpcd-mod-luci, curl, firewall4, uci"
+
+CREDENTIAL_FIELDS = ("username", "password", "wifi_username", "wifi_password")
 
 
 def normalize_mode(path: Path) -> int:
@@ -145,6 +148,28 @@ def make_outer_tar_gz(debian_binary: bytes, control_gz: bytes, data_gz: bytes, e
     return gzip.compress(buf.getvalue(), compresslevel=9, mtime=0)
 
 
+def credential_errors(cfg: str) -> list[str]:
+    """Return every non-empty credential option or unparsable config line.
+
+    UCI accepts single-quoted, double-quoted, and unquoted values, plus
+    arbitrary indentation; a single-quote-only regex is not a safe check.
+    Parse each line with shell-like tokenisation and fail closed if a line
+    cannot be parsed or a credential field has a non-empty value.  Never
+    include a credential value in the error message.
+    """
+    errors: list[str] = []
+    for lineno, line in enumerate(cfg.splitlines(), 1):
+        try:
+            tokens = shlex.split(line, comments=True, posix=True)
+        except ValueError:
+            errors.append(f"line {lineno}: cannot parse UCI config line")
+            continue
+        if len(tokens) >= 2 and tokens[0] in ("option", "list") and tokens[1] in CREDENTIAL_FIELDS:
+            if any(value != "" for value in tokens[2:]):
+                errors.append(f"line {lineno}: non-empty {tokens[1]} (value hidden)")
+    return errors
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-dir", default=str(ROOT / "dist"))
@@ -158,13 +183,11 @@ def main() -> int:
 
     # Fail closed if someone accidentally put credentials back into the source template.
     cfg = (FILES_DIR / "etc/config/drcom").read_text(encoding="utf-8")
-    import re
-
-    for field in ("username", "password", "wifi_username", "wifi_password"):
-        m = re.search(rf"^\s*option\s+{field}\s+'(.*)'\s*$", cfg, re.M)
-        if m and m.group(1) != "":
-            print(f"ERROR: files/etc/config/drcom has a non-empty {field}; refusing to build", file=sys.stderr)
-            return 1
+    error_list = credential_errors(cfg)
+    if error_list:
+        for message in error_list:
+            print(f"ERROR: files/etc/config/drcom: {message}; refusing to build", file=sys.stderr)
+        return 1
 
     data_tar = build_data_tar(epoch)
     installed_size = len(data_tar)
