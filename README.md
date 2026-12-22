@@ -6,7 +6,7 @@
 
 > **Only for Dr.COM web portals.** This project is not a PPPoE / 802.1X / Ruijie / generic router dialer. It is tested on ImmortalWrt 24.10.4 (nftables/fw4, procd, BusyBox ash) with a wired Dr.COM portal and a 5 GHz STA relay. Other OpenWrt versions, other hardware and other Dr.COM deployments are untested.
 
-![LuCI 页面（示意，已隐去账号与地址）](docs/drcom-duallink-luci.png)
+![LuCI 页面（示意，账号与密码已留空）](docs/drcom-duallink-luci.png)
 
 ## 功能
 
