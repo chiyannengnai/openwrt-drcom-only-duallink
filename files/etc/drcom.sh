@@ -1,0 +1,1312 @@
+#!/bin/sh
+# ============================================================
+# 校园网（有线 + 5G 无线中继）双线 + USB CPE 保底守护脚本
+# v9  for OpenWrt 24.10 (ImmortalWrt), busybox ash
+#
+# 架构:
+#   - 有线 WAN（wan，账号 USER/PASS）和 5G 中继（phy1-sta0，账号
+#     WIFI_USER/WIFI_PASS）用两个不同账号各自登录，可同时在线。
+#   - 表 100/101/91 分别给 有线/无线/CPE 做源+目的探测和认证路由，
+#     探测/登录永远绑定源 IP 并用规则锁定到自己的表，不依赖主路由。
+#   - 默认路由：netifd 保持 wan metric 20、wwan metric 40、CPE metric 30。
+#     守护进程用 metric 10 的默认路由决定局域网出口：
+#       bond  -> metric10 via 有线 + nft 按连接加权打 mark（0 有线 / 1 无线）
+#       wan   -> metric10 via 有线
+#       wifi  -> metric10 via 5G 中继
+#       cpe   -> metric10 via CPE
+#       none  -> 不加覆盖
+#   - 任何一路连续 2 次探测失败就立刻移出；只有另一条校园线可用就单线，
+#     两条都不可用才用 CPE。掉线那一路按 10s 起步退避重新登录；
+#     接口返回成功且联网验证后，还要连续 2 次探测成功并稳定 20 秒才重新加入。
+#   - 有线探针: pref190 + from WAN_IP to 223.5.5.5/223.6.6.6 lookup 100
+#     中继探针: pref191 + lookup 101；CPE 探针: pref192 + lookup 91
+#     认证网关: pref195 (有线) / 196 (中继) from IP to SRV lookup 100/101
+#   - bond 时 pref170 fwmark 0x1 lookup 101，nft 在 prerouting 对来自
+#     br-lan 的 IPv4 TCP/UDP 按五元组 jhash 对 100 取模：落在 wan_share %
+#     内写 meta mark 0（走有线），其余写 1（走 5G 中继），同一连接稳定；
+#     不用 ct mark，避免被 UA2F 的 HTTP 标记覆盖。pref150 让 192.168.0.0/16
+#     回 main，避免局域网访问 CPE 后台被分流。
+#   - 流量统计按 wan / phy1-sta0 / usb0 网卡收发的字节累计；分今日、本月、
+#     累计；保存在 /etc/drcom_traffic.db（兼容 v8 数据，新增 WIFI 字段）。
+#   - 不使用 mwan3、不重拨 WAN、不改 netifd 的动态路由和防火墙 offload 设置。
+#     启动/退出都会清理本脚本的规则、表 100/101/91、metric10 和 nft 表。
+#
+# 配置: /etc/config/drcom 的 drcom.main（可在 LuCI 服务菜单里改）
+# 调试: /etc/drcom.sh status | check | cleanup | help
+# ============================================================
+
+. /lib/functions.sh
+
+# ---------- 固定参数 ----------
+LOG="/tmp/drcom.log"
+LOCK="/tmp/drcom.lock"
+STATUS_FILE="/tmp/drcom.status.json"
+TRAFFIC_FILE="/etc/drcom_traffic.db"
+
+WAN_TABLE=100
+WIFI_TABLE=101
+CPE_TABLE=91
+PREF_GUARD=150
+PREF_FWMARK=170
+PREF_WAN_PROBE=190
+PREF_WIFI_PROBE=191
+PREF_CPE_PROBE=192
+PREF_WAN_PORTAL=195
+PREF_WIFI_PORTAL=196
+ACTIVE_METRIC=10
+LAN_GUARD="192.168.0.0/16"
+PROBE_IPS="223.5.5.5 223.6.6.6"
+CHECK_TIMEOUT=1
+LOOP_SLEEP=2
+TRAFFIC_SAVE_INTERVAL=300
+FAIL_LIMIT=2
+RECOVER_LIMIT=2
+RECOVER_HOLD=20
+LOGIN_FIRST=10
+LOGIN_MAX=180
+COOL_205=45
+CHECK_BODY="/tmp/drcom_check_body.$$"
+CHECK_HDR="/tmp/drcom_check_hdr.$$"
+
+# 默认值；load_config 会从 UCI 覆盖
+ENABLED=1
+USER=""
+PASS=""
+WIFI_ENABLED=1
+WIFI_USER=""
+WIFI_PASS=""
+WAN_SHARE=90
+SRV="10.255.255.222"
+R1="0"
+R2=""
+R3="0"
+R6="0"
+WAN_DEV="wan"
+WIFI_DEV="phy1-sta0"
+CPE_DEV="usb0"
+LAN_DEV="br-lan"
+HTTP_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+
+# 运行期变量
+STOP=0
+STATE="none"
+STATE_SINCE=0
+PATH_MODE=""
+LAST_EVENT=""
+NOW=0
+RULES_KEY=""
+SYNC_QUIET=0
+
+WAN_IP=""
+WAN_GW=""
+WAN_CIDR=""
+WAN_KEY=""
+WAN_ONLINE=0
+WAN_ACTIVE=0
+WAN_FAIL=0
+WAN_STREAK=0
+WAN_SINCE=0
+WAN_NEXT=0
+WAN_BACKOFF=10
+WIFI_IP=""
+WIFI_GW=""
+WIFI_CIDR=""
+WIFI_KEY=""
+WIFI_ONLINE=0
+WIFI_ACTIVE=0
+WIFI_FAIL=0
+WIFI_STREAK=0
+WIFI_SINCE=0
+WIFI_NEXT=0
+WIFI_BACKOFF=10
+CPE_IP=""
+CPE_GW=""
+CPE_CIDR=""
+CPE_HAS_DEFAULT=0
+CPE_KEY=""
+CPE_ONLINE=0
+
+# 流量统计（字节；RX=下行，TX=上行）
+TR_LOADED=0
+TR_DIRTY=0
+TR_LAST_SAVE=0
+TR_SINCE=0
+TR_DAY=""
+TR_MONTH=""
+TR_TOT_WAN_RX=0
+TR_TOT_WAN_TX=0
+TR_TOT_WIFI_RX=0
+TR_TOT_WIFI_TX=0
+TR_TOT_CPE_RX=0
+TR_TOT_CPE_TX=0
+TR_DAY_WAN_RX=0
+TR_DAY_WAN_TX=0
+TR_DAY_WIFI_RX=0
+TR_DAY_WIFI_TX=0
+TR_DAY_CPE_RX=0
+TR_DAY_CPE_TX=0
+TR_MONTH_WAN_RX=0
+TR_MONTH_WAN_TX=0
+TR_MONTH_WIFI_RX=0
+TR_MONTH_WIFI_TX=0
+TR_MONTH_CPE_RX=0
+TR_MONTH_CPE_TX=0
+RT_WAN_RX=""
+RT_WAN_TX=""
+RT_WIFI_RX=""
+RT_WIFI_TX=""
+RT_CPE_RX=""
+RT_CPE_TX=""
+
+# ---------- 日志 / 配置 ----------
+log() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
+    local sz
+    sz=$(wc -c < "$LOG" 2>/dev/null)
+    if [ -n "$sz" ] && [ "$sz" -gt 262144 ]; then
+        tail -n 600 "$LOG" > "$LOG.tmp.$$" 2>/dev/null && mv "$LOG.tmp.$$" "$LOG"
+    fi
+}
+
+note() {
+    LAST_EVENT="$1"
+    log "$1"
+}
+
+load_config() {
+    config_load drcom
+    config_get_bool ENABLED main enabled 1
+    config_get USER main username ''
+    config_get PASS main password ''
+    config_get_bool WIFI_ENABLED main wifi_enabled 1
+    config_get WIFI_USER main wifi_username ''
+    config_get WIFI_PASS main wifi_password ''
+    config_get WAN_SHARE main wan_share '90'
+    case "$WAN_SHARE" in ''|*[!0-9]*) WAN_SHARE=90 ;; esac
+    if [ "$WAN_SHARE" -lt 10 ]; then WAN_SHARE=10; fi
+    if [ "$WAN_SHARE" -gt 90 ]; then WAN_SHARE=90; fi
+    config_get SRV main server '10.255.255.222'
+    config_get R1 main r1 '0'
+    config_get R2 main r2 ''
+    config_get R3 main r3 '0'
+    config_get R6 main r6 '0'
+    config_get WAN_DEV main wan_device 'wan'
+    config_get WIFI_DEV main wifi_device 'phy1-sta0'
+    config_get CPE_DEV main cpe_device 'usb0'
+    config_get LAN_DEV main lan_device 'br-lan'
+}
+
+# ---------- 通用小工具 ----------
+getv() {
+    eval "printf '%s' \"\${$1}\""
+}
+
+setv() {
+    eval "$1=\"\$2\""
+}
+
+link_label() {
+    case "$1" in
+        WAN) printf '%s' "有线校园网" ;;
+        WIFI) printf '%s' "5G 中继校园网" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+link_dev() {
+    case "$1" in
+        WAN) printf '%s' "$WAN_DEV" ;;
+        WIFI) printf '%s' "$WIFI_DEV" ;;
+        CPE) printf '%s' "$CPE_DEV" ;;
+    esac
+}
+
+link_user() {
+    case "$1" in
+        WAN) printf '%s' "$USER" ;;
+        WIFI) printf '%s' "$WIFI_USER" ;;
+    esac
+}
+
+link_pass() {
+    case "$1" in
+        WAN) printf '%s' "$PASS" ;;
+        WIFI) printf '%s' "$WIFI_PASS" ;;
+    esac
+}
+
+# ---------- 网络地址 / 路由 ----------
+get_if_ip() {
+    ip -4 addr show dev "$1" 2>/dev/null | awk '$1=="inet" { split($2,a,"/"); print a[1]; exit }'
+}
+
+get_if_cidr() {
+    # ip addr 是主机地址+掩码（例如 192.168.1.101/24），直连路由里才是网络前缀。
+    ip -4 route show dev "$1" scope link 2>/dev/null | awk 'NR==1 { print $1; exit }'
+}
+
+get_if_gw() {
+    ip -4 route show default 2>/dev/null | awk -v dev="$1" '
+        {
+            via = "";
+            found = 0;
+            for (i = 1; i <= NF; i++) {
+                if ($i == "via") via = $(i+1);
+                if ($i == "dev" && $(i+1) == dev) found = 1;
+            }
+            if (found && via != "") { print via; exit }
+        }'
+}
+
+has_if_default() {
+    ip -4 route show default 2>/dev/null | awk -v dev="$1" '
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i == "dev" && $(i+1) == dev) found = 1;
+            }
+        }
+        END { exit !found }'
+}
+
+reset_link_state() {
+    local L="$1" ip now
+    ip=$(getv "${L}_IP")
+    now=${NOW:-$(date +%s)}
+    setv "${L}_ONLINE" 0
+    setv "${L}_ACTIVE" 0
+    setv "${L}_FAIL" 0
+    setv "${L}_STREAK" 0
+    setv "${L}_SINCE" 0
+    setv "${L}_BACKOFF" "$LOGIN_FIRST"
+    if [ -n "$ip" ]; then
+        setv "${L}_NEXT" "$((now + LOGIN_FIRST))"
+    else
+        setv "${L}_NEXT" 0
+    fi
+    setv "${L}_KEY" ""
+}
+
+reset_all_link_state() {
+    WAN_IP=""; WAN_GW=""; WAN_CIDR=""; WAN_KEY=""
+    WAN_ONLINE=0; WAN_ACTIVE=0; WAN_FAIL=0; WAN_STREAK=0; WAN_SINCE=0; WAN_NEXT=0; WAN_BACKOFF=$LOGIN_FIRST
+    WIFI_IP=""; WIFI_GW=""; WIFI_CIDR=""; WIFI_KEY=""
+    WIFI_ONLINE=0; WIFI_ACTIVE=0; WIFI_FAIL=0; WIFI_STREAK=0; WIFI_SINCE=0; WIFI_NEXT=0; WIFI_BACKOFF=$LOGIN_FIRST
+    CPE_IP=""; CPE_GW=""; CPE_CIDR=""; CPE_HAS_DEFAULT=0; CPE_KEY=""; CPE_ONLINE=0
+    RULES_KEY=""
+}
+
+sync_one_table() {
+    local L="$1" table="$2" dev="$3"
+    local ip cidr gw hasd key oldkey
+    ip=$(getv "${L}_IP")
+    cidr=$(getv "${L}_CIDR")
+    gw=$(getv "${L}_GW")
+    hasd="0"
+    [ "$L" = "CPE" ] && hasd=$(getv CPE_HAS_DEFAULT)
+    if [ "$L" = "CPE" ]; then
+        key="$ip|$cidr|$gw|$hasd"
+    else
+        key="$ip|$cidr|$gw"
+    fi
+    oldkey=$(getv "${L}_KEY")
+    if [ "$key" != "$oldkey" ]; then
+        ip route flush table "$table" 2>/dev/null
+        setv "${L}_KEY" "$key"
+    fi
+    if [ -n "$ip" ] && [ -n "$cidr" ]; then
+        ip route replace "$cidr" dev "$dev" table "$table" 2>/dev/null
+        if [ -n "$gw" ]; then
+            ip route replace default via "$gw" dev "$dev" table "$table" 2>/dev/null
+        elif [ "$L" = "CPE" ] && [ "$hasd" = "1" ]; then
+            ip route replace default dev "$dev" table "$table" 2>/dev/null
+        fi
+    fi
+}
+
+sync_links() {
+    local newip newgw newcidr oldip cpehas
+
+    newip=$(get_if_ip "$WAN_DEV")
+    newgw=""; newcidr=""
+    if [ -n "$newip" ]; then
+        newgw=$(get_if_gw "$WAN_DEV")
+        newcidr=$(get_if_cidr "$WAN_DEV")
+    fi
+    oldip=$(getv WAN_IP)
+    setv WAN_IP "$newip"; setv WAN_GW "$newgw"; setv WAN_CIDR "$newcidr"
+    if [ "$newip" != "$oldip" ]; then
+        reset_link_state WAN
+        [ "$SYNC_QUIET" = "1" ] || log "有线校园网（${WAN_DEV}）地址变化：${oldip:-无} -> ${newip:-无}"
+    fi
+
+    newip=$(get_if_ip "$WIFI_DEV")
+    newgw=""; newcidr=""
+    if [ -n "$newip" ]; then
+        newgw=$(get_if_gw "$WIFI_DEV")
+        newcidr=$(get_if_cidr "$WIFI_DEV")
+    fi
+    oldip=$(getv WIFI_IP)
+    setv WIFI_IP "$newip"; setv WIFI_GW "$newgw"; setv WIFI_CIDR "$newcidr"
+    if [ "$newip" != "$oldip" ]; then
+        reset_link_state WIFI
+        [ "$SYNC_QUIET" = "1" ] || log "5G 中继校园网（${WIFI_DEV}）地址变化：${oldip:-无} -> ${newip:-无}"
+    fi
+
+    newip=$(get_if_ip "$CPE_DEV")
+    newgw=""; newcidr=""; cpehas=0
+    if [ -n "$newip" ]; then
+        newgw=$(get_if_gw "$CPE_DEV")
+        newcidr=$(get_if_cidr "$CPE_DEV")
+        if has_if_default "$CPE_DEV"; then cpehas=1; fi
+    fi
+    oldip=$(getv CPE_IP)
+    setv CPE_IP "$newip"; setv CPE_GW "$newgw"; setv CPE_CIDR "$newcidr"; setv CPE_HAS_DEFAULT "$cpehas"
+    if [ "$newip" != "$oldip" ]; then
+        [ "$SYNC_QUIET" = "1" ] || log "CPE（${CPE_DEV}）地址变化：${oldip:-无} -> ${newip:-无}"
+    fi
+
+    sync_one_table WAN "$WAN_TABLE" "$WAN_DEV"
+    sync_one_table WIFI "$WIFI_TABLE" "$WIFI_DEV"
+    sync_one_table CPE "$CPE_TABLE" "$CPE_DEV"
+    sync_probe_rules
+}
+
+remove_probe_rules() {
+    local p
+    for p in "$PREF_WAN_PROBE" "$PREF_WIFI_PROBE" "$PREF_CPE_PROBE" "$PREF_WAN_PORTAL" "$PREF_WIFI_PORTAL" 193 194; do
+        while ip rule del pref "$p" 2>/dev/null; do :; done
+    done
+}
+
+add_route_rules() {
+    local rip
+    if [ -n "$WAN_IP" ]; then
+        for rip in $PROBE_IPS; do
+            ip rule add pref "$PREF_WAN_PROBE" from "$WAN_IP" to "$rip" lookup "$WAN_TABLE" 2>/dev/null
+        done
+        ip rule add pref "$PREF_WAN_PORTAL" from "$WAN_IP" to "$SRV" lookup "$WAN_TABLE" 2>/dev/null
+    fi
+    if [ -n "$WIFI_IP" ]; then
+        for rip in $PROBE_IPS; do
+            ip rule add pref "$PREF_WIFI_PROBE" from "$WIFI_IP" to "$rip" lookup "$WIFI_TABLE" 2>/dev/null
+        done
+        ip rule add pref "$PREF_WIFI_PORTAL" from "$WIFI_IP" to "$SRV" lookup "$WIFI_TABLE" 2>/dev/null
+    fi
+    if [ -n "$CPE_IP" ]; then
+        for rip in $PROBE_IPS; do
+            ip rule add pref "$PREF_CPE_PROBE" from "$CPE_IP" to "$rip" lookup "$CPE_TABLE" 2>/dev/null
+        done
+    fi
+}
+
+# 源+目的都匹配的规则只影响本守护进程绑定源地址的探测/认证流量，
+# 不碰局域网转发、dnsmasq 上游 DNS 或 DHCP 续租。
+sync_probe_rules() {
+    local key="$WAN_IP|$WIFI_IP|$CPE_IP"
+    local expected=0 actual rip
+    if [ -n "$WAN_IP" ]; then
+        for rip in $PROBE_IPS; do expected=$((expected + 1)); done
+        expected=$((expected + 1))
+    fi
+    if [ -n "$WIFI_IP" ]; then
+        for rip in $PROBE_IPS; do expected=$((expected + 1)); done
+        expected=$((expected + 1))
+    fi
+    if [ -n "$CPE_IP" ]; then
+        for rip in $PROBE_IPS; do expected=$((expected + 1)); done
+    fi
+    actual=$(ip rule show 2>/dev/null | grep -cE "^(${PREF_WAN_PROBE}|${PREF_WIFI_PROBE}|${PREF_CPE_PROBE}|${PREF_WAN_PORTAL}|${PREF_WIFI_PORTAL}):")
+    if [ "$key" = "$RULES_KEY" ] && [ "$actual" = "$expected" ]; then
+        return 0
+    fi
+    remove_probe_rules
+    RULES_KEY="$key"
+    add_route_rules
+}
+
+flush_connections() {
+    nft flush flowtable inet fw4 ft 2>/dev/null
+    if [ -e /proc/net/nf_conntrack ]; then
+        echo f > /proc/net/nf_conntrack 2>/dev/null
+    fi
+}
+
+remove_mode_rules() {
+    while ip rule del pref "$PREF_GUARD" 2>/dev/null; do :; done
+    while ip rule del pref "$PREF_FWMARK" 2>/dev/null; do :; done
+    nft delete table inet drcom_lb 2>/dev/null
+}
+
+clear_metric10_routes() {
+    ip -4 route show default 2>/dev/null | awk -v m="$ACTIVE_METRIC" '
+        {
+            found = 0; via = ""; dev = "";
+            for (i = 1; i <= NF; i++) {
+                if ($i == "metric" && $(i+1) == m) found = 1;
+                if ($i == "via") via = $(i+1);
+                if ($i == "dev") dev = $(i+1);
+            }
+            if (found && dev != "") {
+                if (via != "") print "default via " via " dev " dev " metric " m;
+                else print "default dev " dev " metric " m;
+            }
+        }' | while read -r r; do ip route del $r 2>/dev/null; done
+}
+
+add_active_route() {
+    local L="$1" dev gw
+    dev=$(link_dev "$L")
+    gw=$(getv "${L}_GW")
+    case "$L" in
+        CPE)
+            if [ -n "$gw" ]; then
+                ip route replace default via "$gw" dev "$dev" metric "$ACTIVE_METRIC" 2>/dev/null
+            else
+                ip route replace default dev "$dev" metric "$ACTIVE_METRIC" 2>/dev/null
+            fi
+            ;;
+        *)
+            [ -n "$gw" ] || return 1
+            ip route replace default via "$gw" dev "$dev" metric "$ACTIVE_METRIC" 2>/dev/null
+            ;;
+    esac
+}
+
+install_bond_nft() {
+    local wifi_share=$((100 - WAN_SHARE))
+    nft -f - <<EOF
+table inet drcom_lb {
+    chain prerouting {
+        type filter hook prerouting priority -145; policy accept;
+        iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto tcp meta mark set jhash ip saddr . ip daddr . tcp sport . tcp dport mod 100
+        iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto tcp meta mark < $wifi_share meta mark set 1
+        iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto tcp meta mark >= $wifi_share meta mark set 0
+        iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto udp meta mark set jhash ip saddr . ip daddr . udp sport . udp dport mod 100
+        iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto udp meta mark < $wifi_share meta mark set 1
+        iifname "$LAN_DEV" meta nfproto ipv4 meta l4proto udp meta mark >= $wifi_share meta mark set 0
+    }
+}
+EOF
+}
+
+bond_rule_ok() {
+    nft list table inet drcom_lb >/dev/null 2>&1 || return 1
+    ip rule show 2>/dev/null | grep -qE "^${PREF_FWMARK}:" || return 1
+    ip rule show 2>/dev/null | grep -qE "^${PREF_GUARD}:" || return 1
+    return 0
+}
+
+cpe_override_usable() {
+    [ -n "$CPE_IP" ] && { [ -n "$CPE_GW" ] || [ "$CPE_HAS_DEFAULT" = "1" ]; }
+}
+
+desired_mode() {
+    if [ "$WAN_ACTIVE" = "1" ] && [ "$WIFI_ACTIVE" = "1" ]; then
+        echo bond
+    elif [ "$WAN_ACTIVE" = "1" ]; then
+        echo wan
+    elif [ "$WIFI_ACTIVE" = "1" ]; then
+        echo wifi
+    elif [ "$CPE_ONLINE" = "1" ] && cpe_override_usable; then
+        echo cpe
+    else
+        echo none
+    fi
+}
+
+# 让默认出口与双线/单线/CPE 状态一致。只有模式改变（或规则丢失）才重建并清连接。
+apply_mode() {
+    local new old
+    new=$(desired_mode)
+    if [ "$new" = "$PATH_MODE" ]; then
+        if [ "$new" = "bond" ] && ! bond_rule_ok; then
+            log "检测到双线均衡规则丢失，正在重建"
+            PATH_MODE=""
+        else
+            return 0
+        fi
+    fi
+
+    old="$PATH_MODE"
+    remove_mode_rules
+    clear_metric10_routes
+
+    case "$new" in
+        bond)
+            ip rule add pref "$PREF_GUARD" to "$LAN_GUARD" lookup main 2>/dev/null
+            ip rule add pref "$PREF_FWMARK" fwmark 0x1 lookup "$WIFI_TABLE" 2>/dev/null
+            if install_bond_nft && bond_rule_ok; then
+                add_active_route WAN
+            else
+                log "启用双线按连接负载均衡失败，降级为有线单线"
+                remove_mode_rules
+                new="wan"
+                add_active_route WAN
+            fi
+            ;;
+        wan)
+            add_active_route WAN
+            ;;
+        wifi)
+            add_active_route WIFI
+            ;;
+        cpe)
+            add_active_route CPE
+            ;;
+        none)
+            ;;
+    esac
+
+    PATH_MODE="$new"
+    STATE="$new"
+    STATE_SINCE=$(date +%s)
+    if [ -n "$old" ] || [ "$new" != "none" ]; then
+        flush_connections
+    fi
+
+    case "$new" in
+        bond) note "双线校园网在线，已按连接比例分流（有线 ${WAN_SHARE}% / 5G 中继 $((100 - WAN_SHARE))%；${WAN_IP} / ${WIFI_IP}）" ;;
+        wan) note "仅校园网有线在线，流量走有线校园网（${WAN_IP}）" ;;
+        wifi) note "仅 5G 中继校园网在线，流量走无线校园网（${WIFI_IP}）" ;;
+        cpe) note "两条校园网线路均不可用，已切换到 CPE" ;;
+        none) note "两条校园网线路与 CPE 均不可用，等待网络恢复" ;;
+    esac
+}
+
+cleanup_policy() {
+    local had=0 rules p t
+    rules=$(ip rule show 2>/dev/null | grep -cE "^(${PREF_GUARD}|${PREF_FWMARK}|${PREF_WAN_PROBE}|${PREF_WIFI_PROBE}|${PREF_CPE_PROBE}|${PREF_WAN_PORTAL}|${PREF_WIFI_PORTAL}|193|194):")
+    if [ "${rules:-0}" -gt 0 ] 2>/dev/null; then
+        had=1
+    fi
+    if ip route show default 2>/dev/null | grep -q "metric ${ACTIVE_METRIC}"; then
+        had=1
+    fi
+    if nft list table inet drcom_lb >/dev/null 2>&1; then
+        had=1
+    fi
+
+    for p in "$PREF_GUARD" "$PREF_FWMARK" "$PREF_WAN_PROBE" "$PREF_WIFI_PROBE" "$PREF_CPE_PROBE" "$PREF_WAN_PORTAL" "$PREF_WIFI_PORTAL" 193 194; do
+        while ip rule del pref "$p" 2>/dev/null; do :; done
+    done
+    nft delete table inet drcom_lb 2>/dev/null
+    clear_metric10_routes
+    for t in "$WAN_TABLE" "$WIFI_TABLE" "$CPE_TABLE"; do
+        ip route flush table "$t" 2>/dev/null
+    done
+    RULES_KEY=""
+    WAN_KEY=""; WIFI_KEY=""; CPE_KEY=""
+    PATH_MODE=""
+    if [ "$had" = "1" ]; then
+        flush_connections
+    fi
+}
+
+# ---------- 健康检查（纯 IP，不依赖 DNS） ----------
+# 只信任 223.5.5.5 / 223.6.6.6 的 404 + text/plain + nosniff + 恰好 1 字节
+# 换行的响应。上游是否有点小抖动最多影响短暂切换，校园网恢复后连续 2 次 +
+# 稳定 20 秒才会回到负载均衡。不要加入不在探测规则里的备用 URL（v8 教训：
+# 落到主表会经 CPE 得到“假在线”）。
+http_ok() {
+    local src="$1"
+    local code url body_len
+
+    for url in "http://223.5.5.5/" "http://223.6.6.6/"; do
+        : > "$CHECK_BODY"
+        : > "$CHECK_HDR"
+        code=$(curl -sS -m "$CHECK_TIMEOUT" --interface "$src" \
+            -D "$CHECK_HDR" -o "$CHECK_BODY" -w '%{http_code}' "$url" 2>/dev/null)
+        body_len=$(wc -c < "$CHECK_BODY" 2>/dev/null | tr -d ' ')
+        if [ "$code" = "404" ] && [ "$body_len" = "1" ] \
+            && grep -qi '^content-type:[[:space:]]*text/plain' "$CHECK_HDR" \
+            && grep -qi '^x-content-type-options:[[:space:]]*nosniff' "$CHECK_HDR"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ---------- 认证 ----------
+portal_login() {
+    local src="$1" user="$2" pass="$3" v
+    v=$(date +%s | tail -c 5)
+    curl -sS -m 10 --interface "$src" -A "$HTTP_UA" -G \
+        --data-urlencode "callback=dr1003" \
+        --data-urlencode "DDDDD=${user}" \
+        --data-urlencode "upass=${pass}" \
+        --data-urlencode "0MKKey=123456" \
+        --data-urlencode "R1=$R1" \
+        --data-urlencode "R2=$R2" \
+        --data-urlencode "R3=$R3" \
+        --data-urlencode "R6=$R6" \
+        --data-urlencode "para=00" \
+        --data-urlencode "v6ip=" \
+        --data-urlencode "terminal_type=1" \
+        --data-urlencode "lang=zh-cn" \
+        --data-urlencode "jsVersion=4.1.3" \
+        --data-urlencode "v=$v" \
+        --data-urlencode "lang=zh" \
+        "http://${SRV}/drcom/login" 2>/dev/null
+}
+
+portal_logout() {
+    local src="$1" user="$2" pass="$3" v
+    v=$(date +%s | tail -c 5)
+    curl -sS -m 5 --interface "$src" -A "$HTTP_UA" -G \
+        --data-urlencode "callback=dr1003" \
+        --data-urlencode "DDDDD=${user}" \
+        --data-urlencode "upass=${pass}" \
+        --data-urlencode "0MKKey=123456" \
+        --data-urlencode "v=$v" \
+        --data-urlencode "lang=zh" \
+        "http://${SRV}/drcom/logout" >/dev/null 2>&1
+}
+
+freeze_sec() {
+    printf '%s' "$1" | sed -n 's/.*[^0-9]\([0-9]\{1,4\}\) *s.*/\1/p' | head -1
+}
+
+safe_response() {
+    printf '%s' "$1" | tr '\r\n' '  ' | cut -c1-240
+}
+
+verify_online() {
+    local src="$1" i=0
+    while [ "$i" -lt 3 ]; do
+        i=$((i + 1))
+        sleep 1
+        if http_ok "$src"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+schedule_backoff() {
+    local L="$1" b n
+    b=$(getv "${L}_BACKOFF")
+    b=$((b * 2))
+    if [ "$b" -gt "$LOGIN_MAX" ] || [ "$b" -le 0 ] 2>/dev/null; then
+        b=$LOGIN_MAX
+    fi
+    n=$(date +%s)
+    setv "${L}_BACKOFF" "$b"
+    setv "${L}_NEXT" "$((n + b))"
+}
+
+# 调用前已确认该路探测失败。返回 0 表示接口返回成功且联网验证通过。
+attempt_login() {
+    local L="$1" label now ip acct pass rc res f safe wait_s
+
+    label=$(link_label "$L")
+    now=$(date +%s)
+    acct=$(link_user "$L")
+    pass=$(link_pass "$L")
+    ip=$(getv "${L}_IP")
+
+    if [ -z "$acct" ] || [ -z "$pass" ]; then
+        log "${label}：未配置账号或密码，跳过登录"
+        setv "${L}_NEXT" "$((now + 60))"
+        return 1
+    fi
+    if [ -z "$ip" ]; then
+        log "${label}：登录跳过，没有 IPv4 地址"
+        setv "${L}_NEXT" "$((now + 15))"
+        return 1
+    fi
+    if ! ping -I "$ip" -c 1 -W 1 "$SRV" >/dev/null 2>&1; then
+        log "${label}：登录跳过，认证网关 ${SRV} 不可达"
+        setv "${L}_NEXT" "$((now + 10))"
+        return 1
+    fi
+
+    log "${label}：尝试登录（账号 ${acct}）"
+    res=$(portal_login "$ip" "$acct" "$pass")
+    rc=$?
+    NOW=$(date +%s)
+    if [ "$rc" -ne 0 ]; then
+        note "${label} 登录请求失败（curl 退出码 ${rc}）"
+        schedule_backoff "$L"
+        return 1
+    fi
+
+    case "$res" in
+        *'"result":1'*)
+            log "${label} 登录接口返回成功，开始联网验证"
+            if verify_online "$ip"; then
+                note "${label} 重新登录成功，等待稳定后加入"
+                setv "${L}_BACKOFF" "$LOGIN_FIRST"
+                setv "${L}_NEXT" "$(( $(date +%s) + LOGIN_FIRST ))"
+                setv "${L}_STREAK" 0
+                setv "${L}_SINCE" 0
+                return 0
+            fi
+            note "${label} 登录接口返回成功，但联网验证失败"
+            schedule_backoff "$L"
+            return 1
+            ;;
+        *'Error code: 205'*)
+            note "${label} 认证网关返回 205 忙，等待 ${COOL_205} 秒后再试"
+            setv "${L}_BACKOFF" "$COOL_205"
+            setv "${L}_NEXT" "$((NOW + COOL_205))"
+            return 1
+            ;;
+        *'"result":0'*)
+            f=$(freeze_sec "$res")
+            safe=$(safe_response "$res")
+            log "${label} 登录失败：${safe}"
+            if [ -n "$f" ] && [ "$f" -gt 0 ] 2>/dev/null; then
+                wait_s=$((f + 15))
+                if [ "$wait_s" -gt 300 ]; then
+                    wait_s=300
+                fi
+                note "${label} 账号冻结，等待 ${wait_s} 秒后再试"
+                setv "${L}_BACKOFF" "$LOGIN_FIRST"
+                setv "${L}_NEXT" "$((NOW + wait_s))"
+            else
+                note "${label} 登录失败（返回 result:0，无冻结时间）"
+                schedule_backoff "$L"
+            fi
+            return 1
+            ;;
+        *)
+            safe=$(safe_response "$res")
+            log "${label} 无法识别的登录响应：${safe}"
+            note "${label} 登录响应异常，稍后重试"
+            schedule_backoff "$L"
+            return 1
+            ;;
+    esac
+}
+
+# ---------- 流量统计 ----------
+read_net_bytes() {
+    local f="/sys/class/net/$1/statistics/$2"
+    [ -r "$f" ] && cat "$f" 2>/dev/null
+}
+
+traffic_save() {
+    [ "$TR_LOADED" = "1" ] || return 0
+    local now="${1:-$(date +%s)}"
+    local tmp="${TRAFFIC_FILE}.$$"
+    {
+        echo "TR_SINCE=$TR_SINCE"
+        echo "TR_DAY=$TR_DAY"
+        echo "TR_MONTH=$TR_MONTH"
+        echo "TR_TOT_WAN_RX=$TR_TOT_WAN_RX"
+        echo "TR_TOT_WAN_TX=$TR_TOT_WAN_TX"
+        echo "TR_TOT_WIFI_RX=$TR_TOT_WIFI_RX"
+        echo "TR_TOT_WIFI_TX=$TR_TOT_WIFI_TX"
+        echo "TR_TOT_CPE_RX=$TR_TOT_CPE_RX"
+        echo "TR_TOT_CPE_TX=$TR_TOT_CPE_TX"
+        echo "TR_DAY_WAN_RX=$TR_DAY_WAN_RX"
+        echo "TR_DAY_WAN_TX=$TR_DAY_WAN_TX"
+        echo "TR_DAY_WIFI_RX=$TR_DAY_WIFI_RX"
+        echo "TR_DAY_WIFI_TX=$TR_DAY_WIFI_TX"
+        echo "TR_DAY_CPE_RX=$TR_DAY_CPE_RX"
+        echo "TR_DAY_CPE_TX=$TR_DAY_CPE_TX"
+        echo "TR_MONTH_WAN_RX=$TR_MONTH_WAN_RX"
+        echo "TR_MONTH_WAN_TX=$TR_MONTH_WAN_TX"
+        echo "TR_MONTH_WIFI_RX=$TR_MONTH_WIFI_RX"
+        echo "TR_MONTH_WIFI_TX=$TR_MONTH_WIFI_TX"
+        echo "TR_MONTH_CPE_RX=$TR_MONTH_CPE_RX"
+        echo "TR_MONTH_CPE_TX=$TR_MONTH_CPE_TX"
+    } > "$tmp" || { rm -f "$tmp"; return 1; }
+    chmod 600 "$tmp" 2>/dev/null
+    mv "$tmp" "$TRAFFIC_FILE" || { rm -f "$tmp"; return 1; }
+    TR_LAST_SAVE=$now
+    TR_DIRTY=0
+}
+
+traffic_load() {
+    local d m
+    if [ -f "$TRAFFIC_FILE" ]; then
+        . "$TRAFFIC_FILE" 2>/dev/null
+    fi
+    NOW=${NOW:-$(date +%s)}
+    [ "${TR_SINCE:-0}" -gt 0 ] 2>/dev/null || TR_SINCE=$NOW
+    TR_TOT_WIFI_RX=${TR_TOT_WIFI_RX:-0}
+    TR_TOT_WIFI_TX=${TR_TOT_WIFI_TX:-0}
+    TR_DAY_WIFI_RX=${TR_DAY_WIFI_RX:-0}
+    TR_DAY_WIFI_TX=${TR_DAY_WIFI_TX:-0}
+    TR_MONTH_WIFI_RX=${TR_MONTH_WIFI_RX:-0}
+    TR_MONTH_WIFI_TX=${TR_MONTH_WIFI_TX:-0}
+    d=$(date +%Y-%m-%d)
+    m="${d%-*}"
+    if [ "$TR_DAY" != "$d" ]; then
+        TR_DAY="$d"
+        TR_DAY_WAN_RX=0
+        TR_DAY_WAN_TX=0
+        TR_DAY_WIFI_RX=0
+        TR_DAY_WIFI_TX=0
+        TR_DAY_CPE_RX=0
+        TR_DAY_CPE_TX=0
+    fi
+    if [ "$TR_MONTH" != "$m" ]; then
+        TR_MONTH="$m"
+        TR_MONTH_WAN_RX=0
+        TR_MONTH_WAN_TX=0
+        TR_MONTH_WIFI_RX=0
+        TR_MONTH_WIFI_TX=0
+        TR_MONTH_CPE_RX=0
+        TR_MONTH_CPE_TX=0
+    fi
+    # 以启动时网卡原始计数为基线，之后只累计增量；网卡重枚举计数归零时
+    # 把新当前值当本轮新增，不重复累计之前的量。
+    RT_WAN_RX=$(read_net_bytes "$WAN_DEV" rx_bytes)
+    RT_WAN_TX=$(read_net_bytes "$WAN_DEV" tx_bytes)
+    RT_WIFI_RX=$(read_net_bytes "$WIFI_DEV" rx_bytes)
+    RT_WIFI_TX=$(read_net_bytes "$WIFI_DEV" tx_bytes)
+    RT_CPE_RX=$(read_net_bytes "$CPE_DEV" rx_bytes)
+    RT_CPE_TX=$(read_net_bytes "$CPE_DEV" tx_bytes)
+    TR_LOADED=1
+    TR_DIRTY=0
+    traffic_save "$NOW"
+}
+
+traffic_update() {
+    local now d m cur delta
+    [ "$TR_LOADED" = "1" ] || return 0
+    now=${NOW:-$(date +%s)}
+    d=$(date +%Y-%m-%d)
+    m="${d%-*}"
+    if [ "$TR_DAY" != "$d" ]; then
+        TR_DAY="$d"
+        TR_DAY_WAN_RX=0
+        TR_DAY_WAN_TX=0
+        TR_DAY_WIFI_RX=0
+        TR_DAY_WIFI_TX=0
+        TR_DAY_CPE_RX=0
+        TR_DAY_CPE_TX=0
+        TR_DIRTY=1
+    fi
+    if [ "$TR_MONTH" != "$m" ]; then
+        TR_MONTH="$m"
+        TR_MONTH_WAN_RX=0
+        TR_MONTH_WAN_TX=0
+        TR_MONTH_WIFI_RX=0
+        TR_MONTH_WIFI_TX=0
+        TR_MONTH_CPE_RX=0
+        TR_MONTH_CPE_TX=0
+        TR_DIRTY=1
+    fi
+
+    cur=$(read_net_bytes "$WAN_DEV" rx_bytes)
+    if [ -n "$cur" ]; then
+        if [ -z "$RT_WAN_RX" ] || [ "$cur" -lt "$RT_WAN_RX" ]; then delta=$cur; else delta=$((cur - RT_WAN_RX)); fi
+        RT_WAN_RX=$cur
+        if [ "$delta" -gt 0 ]; then
+            TR_TOT_WAN_RX=$((TR_TOT_WAN_RX + delta))
+            TR_DAY_WAN_RX=$((TR_DAY_WAN_RX + delta))
+            TR_MONTH_WAN_RX=$((TR_MONTH_WAN_RX + delta))
+            TR_DIRTY=1
+        fi
+    fi
+    cur=$(read_net_bytes "$WAN_DEV" tx_bytes)
+    if [ -n "$cur" ]; then
+        if [ -z "$RT_WAN_TX" ] || [ "$cur" -lt "$RT_WAN_TX" ]; then delta=$cur; else delta=$((cur - RT_WAN_TX)); fi
+        RT_WAN_TX=$cur
+        if [ "$delta" -gt 0 ]; then
+            TR_TOT_WAN_TX=$((TR_TOT_WAN_TX + delta))
+            TR_DAY_WAN_TX=$((TR_DAY_WAN_TX + delta))
+            TR_MONTH_WAN_TX=$((TR_MONTH_WAN_TX + delta))
+            TR_DIRTY=1
+        fi
+    fi
+
+    cur=$(read_net_bytes "$WIFI_DEV" rx_bytes)
+    if [ -n "$cur" ]; then
+        if [ -z "$RT_WIFI_RX" ] || [ "$cur" -lt "$RT_WIFI_RX" ]; then delta=$cur; else delta=$((cur - RT_WIFI_RX)); fi
+        RT_WIFI_RX=$cur
+        if [ "$delta" -gt 0 ]; then
+            TR_TOT_WIFI_RX=$((TR_TOT_WIFI_RX + delta))
+            TR_DAY_WIFI_RX=$((TR_DAY_WIFI_RX + delta))
+            TR_MONTH_WIFI_RX=$((TR_MONTH_WIFI_RX + delta))
+            TR_DIRTY=1
+        fi
+    fi
+    cur=$(read_net_bytes "$WIFI_DEV" tx_bytes)
+    if [ -n "$cur" ]; then
+        if [ -z "$RT_WIFI_TX" ] || [ "$cur" -lt "$RT_WIFI_TX" ]; then delta=$cur; else delta=$((cur - RT_WIFI_TX)); fi
+        RT_WIFI_TX=$cur
+        if [ "$delta" -gt 0 ]; then
+            TR_TOT_WIFI_TX=$((TR_TOT_WIFI_TX + delta))
+            TR_DAY_WIFI_TX=$((TR_DAY_WIFI_TX + delta))
+            TR_MONTH_WIFI_TX=$((TR_MONTH_WIFI_TX + delta))
+            TR_DIRTY=1
+        fi
+    fi
+
+    cur=$(read_net_bytes "$CPE_DEV" rx_bytes)
+    if [ -n "$cur" ]; then
+        if [ -z "$RT_CPE_RX" ] || [ "$cur" -lt "$RT_CPE_RX" ]; then delta=$cur; else delta=$((cur - RT_CPE_RX)); fi
+        RT_CPE_RX=$cur
+        if [ "$delta" -gt 0 ]; then
+            TR_TOT_CPE_RX=$((TR_TOT_CPE_RX + delta))
+            TR_DAY_CPE_RX=$((TR_DAY_CPE_RX + delta))
+            TR_MONTH_CPE_RX=$((TR_MONTH_CPE_RX + delta))
+            TR_DIRTY=1
+        fi
+    fi
+    cur=$(read_net_bytes "$CPE_DEV" tx_bytes)
+    if [ -n "$cur" ]; then
+        if [ -z "$RT_CPE_TX" ] || [ "$cur" -lt "$RT_CPE_TX" ]; then delta=$cur; else delta=$((cur - RT_CPE_TX)); fi
+        RT_CPE_TX=$cur
+        if [ "$delta" -gt 0 ]; then
+            TR_TOT_CPE_TX=$((TR_TOT_CPE_TX + delta))
+            TR_DAY_CPE_TX=$((TR_DAY_CPE_TX + delta))
+            TR_MONTH_CPE_TX=$((TR_MONTH_CPE_TX + delta))
+            TR_DIRTY=1
+        fi
+    fi
+
+    if [ "$TR_DIRTY" = "1" ] && [ $((now - TR_LAST_SAVE)) -ge "$TRAFFIC_SAVE_INTERVAL" ]; then
+        traffic_save "$now"
+    fi
+}
+
+# ---------- 状态 / 单实例锁 ----------
+write_status() {
+    local tmp="${STATUS_FILE}.$$"
+    local esc cls=0 nextlogin=0 cip=""
+    local c_tot_rx c_tot_tx c_day_rx c_day_tx c_mon_rx c_mon_tx
+
+    esc=$(printf '%s' "$LAST_EVENT" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    if [ "$WAN_ACTIVE" = "1" ] || [ "$WIFI_ACTIVE" = "1" ]; then cls=1; fi
+    if [ "$WAN_ACTIVE" = "1" ]; then
+        cip="$WAN_IP"
+    elif [ "$WIFI_ACTIVE" = "1" ]; then
+        cip="$WIFI_IP"
+    fi
+    if [ "$WAN_ACTIVE" != "1" ] && [ "${WAN_ONLINE:-0}" = "0" ] && [ "${WAN_NEXT:-0}" -gt 0 ] 2>/dev/null; then
+        nextlogin=$WAN_NEXT
+    fi
+    if [ "$WIFI_ENABLED" = "1" ] && [ "$WIFI_ACTIVE" != "1" ] && [ "${WIFI_ONLINE:-0}" = "0" ] && [ "${WIFI_NEXT:-0}" -gt 0 ] 2>/dev/null; then
+        if [ "$nextlogin" -eq 0 ] || [ "$WIFI_NEXT" -lt "$nextlogin" ]; then nextlogin=$WIFI_NEXT; fi
+    fi
+    c_tot_rx=$((TR_TOT_WAN_RX + TR_TOT_WIFI_RX))
+    c_tot_tx=$((TR_TOT_WAN_TX + TR_TOT_WIFI_TX))
+    c_day_rx=$((TR_DAY_WAN_RX + TR_DAY_WIFI_RX))
+    c_day_tx=$((TR_DAY_WAN_TX + TR_DAY_WIFI_TX))
+    c_mon_rx=$((TR_MONTH_WAN_RX + TR_MONTH_WIFI_RX))
+    c_mon_tx=$((TR_MONTH_WAN_TX + TR_MONTH_WIFI_TX))
+
+    cat > "$tmp" <<EOF
+{
+  "state": "$STATE",
+  "mode": "$PATH_MODE",
+  "since": ${STATE_SINCE:-0},
+  "updated": ${NOW:-0},
+  "campus_online": ${cls:-0},
+  "cpe_online": ${CPE_ONLINE:-0},
+  "wifi_enabled": ${WIFI_ENABLED:-1},
+  "wan_share": ${WAN_SHARE:-90},
+  "campus_ip": "$cip",
+  "cpe_ip": "$CPE_IP",
+  "next_login": ${nextlogin:-0},
+  "last_event": "$esc",
+  "links": {
+    "wan": {"online": ${WAN_ONLINE:-0}, "active": ${WAN_ACTIVE:-0}, "ip": "$WAN_IP", "dev": "$WAN_DEV", "next_login": ${WAN_NEXT:-0}, "backoff": ${WAN_BACKOFF:-0}},
+    "wifi": {"online": ${WIFI_ONLINE:-0}, "active": ${WIFI_ACTIVE:-0}, "ip": "$WIFI_IP", "dev": "$WIFI_DEV", "next_login": ${WIFI_NEXT:-0}, "backoff": ${WIFI_BACKOFF:-0}},
+    "cpe": {"online": ${CPE_ONLINE:-0}, "ip": "$CPE_IP", "dev": "$CPE_DEV"}
+  },
+  "traffic": {
+    "since": ${TR_SINCE:-0},
+    "day": "${TR_DAY:-}",
+    "month": "${TR_MONTH:-}",
+    "campus": {
+      "rx": ${c_tot_rx:-0}, "tx": ${c_tot_tx:-0},
+      "day_rx": ${c_day_rx:-0}, "day_tx": ${c_day_tx:-0},
+      "month_rx": ${c_mon_rx:-0}, "month_tx": ${c_mon_tx:-0}
+    },
+    "wan": {
+      "rx": ${TR_TOT_WAN_RX:-0}, "tx": ${TR_TOT_WAN_TX:-0},
+      "day_rx": ${TR_DAY_WAN_RX:-0}, "day_tx": ${TR_DAY_WAN_TX:-0},
+      "month_rx": ${TR_MONTH_WAN_RX:-0}, "month_tx": ${TR_MONTH_WAN_TX:-0}
+    },
+    "wifi": {
+      "rx": ${TR_TOT_WIFI_RX:-0}, "tx": ${TR_TOT_WIFI_TX:-0},
+      "day_rx": ${TR_DAY_WIFI_RX:-0}, "day_tx": ${TR_DAY_WIFI_TX:-0},
+      "month_rx": ${TR_MONTH_WIFI_RX:-0}, "month_tx": ${TR_MONTH_WIFI_TX:-0}
+    },
+    "cpe": {
+      "rx": ${TR_TOT_CPE_RX:-0}, "tx": ${TR_TOT_CPE_TX:-0},
+      "day_rx": ${TR_DAY_CPE_RX:-0}, "day_tx": ${TR_DAY_CPE_TX:-0},
+      "month_rx": ${TR_MONTH_CPE_RX:-0}, "month_tx": ${TR_MONTH_CPE_TX:-0}
+    }
+  }
+}
+EOF
+    mv "$tmp" "$STATUS_FILE" 2>/dev/null
+}
+
+acquire_lock() {
+    local i=0 oldpid
+    while [ "$i" -lt 8 ]; do
+        if mkdir "$LOCK" 2>/dev/null; then
+            echo $$ > "$LOCK/pid"
+            return 0
+        fi
+        oldpid=$(cat "$LOCK/pid" 2>/dev/null)
+        if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null \
+            && grep -q drcom "/proc/$oldpid/cmdline" 2>/dev/null; then
+            i=$((i + 1))
+            sleep 1
+            continue
+        fi
+        rm -rf "$LOCK"
+        i=$((i + 1))
+        sleep 1
+    done
+    return 1
+}
+
+teardown() {
+    traffic_save "$(date +%s)" 2>/dev/null
+    cleanup_policy
+    rm -f "$CHECK_BODY" "$CHECK_HDR"
+    rm -rf "$LOCK"
+}
+
+# ---------- 单路状态更新 ----------
+update_link_state() {
+    local L="$1" label active online fail streak since now elapsed
+    label=$(link_label "$L")
+    active=$(getv "${L}_ACTIVE")
+    online=$(getv "${L}_ONLINE")
+    now=$(date +%s)
+
+    if [ "$active" = "1" ]; then
+        if [ "$online" = "1" ]; then
+            setv "${L}_FAIL" 0
+            setv "${L}_STREAK" 0
+            setv "${L}_SINCE" 0
+        else
+            fail=$(getv "${L}_FAIL")
+            fail=$((fail + 1))
+            setv "${L}_FAIL" "$fail"
+            if [ "$fail" -ge "$FAIL_LIMIT" ]; then
+                log "${label} 连续 ${fail} 次探测失败，移出负载均衡"
+                setv "${L}_ACTIVE" 0
+                setv "${L}_ONLINE" 0
+                setv "${L}_FAIL" 0
+                setv "${L}_STREAK" 0
+                setv "${L}_SINCE" 0
+                setv "${L}_BACKOFF" "$LOGIN_FIRST"
+                setv "${L}_NEXT" "$((now + LOGIN_FIRST))"
+            fi
+        fi
+    else
+        if [ "$online" = "1" ]; then
+            setv "${L}_FAIL" 0
+            streak=$(getv "${L}_STREAK")
+            streak=$((streak + 1))
+            setv "${L}_STREAK" "$streak"
+            since=$(getv "${L}_SINCE")
+            if [ "$since" = "0" ]; then
+                since=$now
+                setv "${L}_SINCE" "$since"
+            fi
+            elapsed=$((now - since))
+            if [ "$streak" -ge "$RECOVER_LIMIT" ] && [ "$elapsed" -ge "$RECOVER_HOLD" ]; then
+                log "${label} 已稳定在线（连续 ${streak} 次，约 ${elapsed} 秒），重新加入"
+                setv "${L}_ACTIVE" 1
+                setv "${L}_FAIL" 0
+                setv "${L}_STREAK" 0
+                setv "${L}_SINCE" 0
+                setv "${L}_NEXT" 0
+                setv "${L}_BACKOFF" "$LOGIN_FIRST"
+            fi
+        else
+            setv "${L}_STREAK" 0
+            setv "${L}_SINCE" 0
+            setv "${L}_FAIL" 0
+        fi
+    fi
+}
+
+# ---------- 主循环 ----------
+run_daemon() {
+    load_config
+    if [ "$ENABLED" != "1" ]; then
+        log "配置中 enabled 不是 1，直接退出"
+        return 0
+    fi
+
+    STOP=0
+    acquire_lock || { log "已有 drcom 实例在运行，退出"; return 0; }
+    trap 'teardown' EXIT
+    trap 'STOP=1' TERM INT
+
+    rm -f "$CHECK_BODY" "$CHECK_HDR"
+    cleanup_policy
+    reset_all_link_state
+    PATH_MODE=""
+    SYNC_QUIET=0
+    NOW=$(date +%s)
+    STATE="none"
+    STATE_SINCE=$NOW
+    LAST_EVENT="守护进程已启动"
+    traffic_load
+    log "drcom v9 启动：有线 ${WAN_DEV}（账号 ${USER:-未配置}） + 5G 中继 ${WIFI_DEV}（${WIFI_ENABLED}，账号 ${WIFI_USER:-未配置}） + CPE ${CPE_DEV}；各用独立账号"
+    sync_links
+
+    # 启动时立即判断已有会话，不等稳定窗口；之后每 2 秒探测。
+    if [ -n "$WAN_IP" ] && http_ok "$WAN_IP"; then
+        WAN_ONLINE=1; WAN_ACTIVE=1; WAN_FAIL=0; WAN_STREAK=0; WAN_SINCE=0; WAN_NEXT=0; WAN_BACKOFF=$LOGIN_FIRST
+    fi
+    if [ "$WIFI_ENABLED" = "1" ] && [ -n "$WIFI_IP" ] && http_ok "$WIFI_IP"; then
+        WIFI_ONLINE=1; WIFI_ACTIVE=1; WIFI_FAIL=0; WIFI_STREAK=0; WIFI_SINCE=0; WIFI_NEXT=0; WIFI_BACKOFF=$LOGIN_FIRST
+    fi
+    [ "$WAN_IP" = "" ] || [ "$WAN_ONLINE" = "1" ] || log "启动时 ${WAN_IP} 探测未通过，稍后尝试重新登录"
+    [ "$WIFI_ENABLED" != "1" ] || [ "$WIFI_IP" = "" ] || [ "$WIFI_ONLINE" = "1" ] || log "启动时 ${WIFI_IP} 探测未通过，稍后尝试重新登录"
+    if [ -n "$CPE_IP" ] && http_ok "$CPE_IP"; then CPE_ONLINE=1; fi
+    NOW=$(date +%s)
+    log "启动探测：有线=${WAN_ONLINE} 5G 中继=${WIFI_ONLINE} CPE=${CPE_ONLINE}"
+    apply_mode
+    NOW=$(date +%s)
+    write_status
+
+    while [ "$STOP" -eq 0 ]; do
+        NOW=$(date +%s)
+        sync_links
+        traffic_update
+
+        WAN_ONLINE=0
+        if [ -n "$WAN_IP" ] && http_ok "$WAN_IP"; then WAN_ONLINE=1; fi
+        [ "$STOP" -ne 0 ] && break
+
+        WIFI_ONLINE=0
+        if [ "$WIFI_ENABLED" = "1" ] && [ -n "$WIFI_IP" ] && http_ok "$WIFI_IP"; then WIFI_ONLINE=1; fi
+        [ "$STOP" -ne 0 ] && break
+
+        CPE_ONLINE=0
+        if [ -n "$CPE_IP" ] && http_ok "$CPE_IP"; then CPE_ONLINE=1; fi
+        [ "$STOP" -ne 0 ] && break
+
+        update_link_state WAN
+        if [ "$WIFI_ENABLED" = "1" ]; then
+            update_link_state WIFI
+        else
+            WIFI_ACTIVE=0; WIFI_ONLINE=0; WIFI_FAIL=0; WIFI_STREAK=0; WIFI_SINCE=0; WIFI_NEXT=0
+        fi
+
+        NOW=$(date +%s)
+        if [ "$WAN_ACTIVE" != "1" ] && [ -n "$WAN_IP" ] && [ "$WAN_ONLINE" != "1" ] && [ "$NOW" -ge "$WAN_NEXT" ]; then
+            attempt_login WAN
+        fi
+        [ "$STOP" -ne 0 ] && break
+        NOW=$(date +%s)
+        if [ "$WIFI_ENABLED" = "1" ] && [ "$WIFI_ACTIVE" != "1" ] && [ -n "$WIFI_IP" ] && [ "$WIFI_ONLINE" != "1" ] && [ "$NOW" -ge "$WIFI_NEXT" ]; then
+            attempt_login WIFI
+        fi
+        [ "$STOP" -ne 0 ] && break
+
+        NOW=$(date +%s)
+        apply_mode
+        NOW=$(date +%s)
+        write_status
+        [ "$STOP" -ne 0 ] && break
+
+        sleep "$LOOP_SLEEP" &
+        wait $!
+    done
+
+    log "drcom 守护进程停止"
+    STATE="stopped"
+    PATH_MODE="stopped"
+    STATE_SINCE=$(date +%s)
+    WAN_ONLINE=0; WAN_ACTIVE=0; WAN_FAIL=0; WAN_STREAK=0; WAN_SINCE=0
+    WIFI_ONLINE=0; WIFI_ACTIVE=0; WIFI_FAIL=0; WIFI_STREAK=0; WIFI_SINCE=0
+    CPE_ONLINE=0
+    LAST_EVENT="服务已停止"
+    NOW=$STATE_SINCE
+    write_status
+    cleanup_policy
+    exit 0
+}
+
+# ---------- 命令行 ----------
+show_status() {
+    if [ -f "$STATUS_FILE" ]; then
+        cat "$STATUS_FILE"
+        echo
+    else
+        echo "尚无状态文件 ${STATUS_FILE}（服务未运行过或已关闭）"
+    fi
+}
+
+do_check() {
+    load_config
+    SYNC_QUIET=1
+    NOW=$(date +%s)
+    sync_links
+    if [ -n "$WAN_IP" ] && http_ok "$WAN_IP"; then
+        echo "有线校园网（${WAN_DEV}）在线  ip=${WAN_IP} gw=${WAN_GW:-none}"
+    else
+        echo "有线校园网（${WAN_DEV}）离线  ip=${WAN_IP:-none} gw=${WAN_GW:-none}"
+    fi
+    if [ "$WIFI_ENABLED" != "1" ]; then
+        echo "5G 中继校园网（${WIFI_DEV}）未启用  ip=${WIFI_IP:-none}"
+    elif [ -n "$WIFI_IP" ] && http_ok "$WIFI_IP"; then
+        echo "5G 中继校园网（${WIFI_DEV}）在线  ip=${WIFI_IP} gw=${WIFI_GW:-none}"
+    else
+        echo "5G 中继校园网（${WIFI_DEV}）离线  ip=${WIFI_IP:-none} gw=${WIFI_GW:-none}"
+    fi
+    if [ -n "$CPE_IP" ] && http_ok "$CPE_IP"; then
+        echo "CPE（${CPE_DEV}）在线  ip=${CPE_IP} gw=${CPE_GW:-none}"
+    else
+        echo "CPE（${CPE_DEV}）离线  ip=${CPE_IP:-none} gw=${CPE_GW:-none}"
+    fi
+    echo "drcom ip rules（150 守卫 / 170 fwmark / 190 有线索 / 191 无线 / 192 CPE / 195 有线认证 / 196 无线认证）:"
+    ip rule show 2>/dev/null | grep -E "^(${PREF_GUARD}|${PREF_FWMARK}|${PREF_WAN_PROBE}|${PREF_WIFI_PROBE}|${PREF_CPE_PROBE}|${PREF_WAN_PORTAL}|${PREF_WIFI_PORTAL}|193|194):" || echo "  (不存在)"
+    echo "有线分流占比=${WAN_SHARE}%（5G 中继 $((100 - WAN_SHARE))%）"
+    for t in "$WAN_TABLE" "$WIFI_TABLE" "$CPE_TABLE"; do
+        echo "table ${t}:"
+        ip route show table "$t" 2>/dev/null | sed 's/^/  /'
+    done
+    echo "nft table inet drcom_lb:"
+    nft list table inet drcom_lb 2>/dev/null | sed 's/^/  /' || true
+    echo "default routes:"
+    ip route show default 2>/dev/null | sed 's/^/  /'
+    rm -f "$CHECK_BODY" "$CHECK_HDR"
+}
+
+do_cleanup() {
+    load_config
+    cleanup_policy
+    echo "已清理 drcom 策略规则、双线 nft 分流表、探测/认证路由表、metric10 覆盖路由、conntrack 与 flowtable"
+}
+
+usage() {
+    cat <<'EOF'
+用法:
+  /etc/drcom.sh daemon   # 由 procd 启动，前台单实例守护
+  /etc/drcom.sh status   # 打印 /tmp/drcom.status.json
+  /etc/drcom.sh check    # 立即探测三条线路和策略路由
+  /etc/drcom.sh cleanup  # 只清理本脚本添加的规则/路由/nft 表/连接跟踪
+  /etc/init.d/drcom start|stop|restart|reload|enable|disable
+EOF
+}
+
+case "$1" in
+    daemon)
+        run_daemon
+        ;;
+    status)
+        show_status
+        ;;
+    check)
+        do_check
+        ;;
+    cleanup)
+        do_cleanup
+        ;;
+    help|-h|--help|'')
+        usage
+        ;;
+    *)
+        usage
+        exit 1
+        ;;
+esac

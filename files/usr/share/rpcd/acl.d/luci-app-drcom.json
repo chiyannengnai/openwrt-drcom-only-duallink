@@ -1,0 +1,18 @@
+{
+	"luci-app-drcom": {
+		"description": "Grant access to the campus network failover service and its status/logs",
+		"read": {
+			"ubus": {
+				"service": [ "list" ]
+			},
+			"uci": [ "drcom" ],
+			"file": {
+				"/tmp/drcom.status.json": [ "read" ],
+				"/tmp/drcom.log": [ "read" ]
+			}
+		},
+		"write": {
+			"uci": [ "drcom" ]
+		}
+	}
+}

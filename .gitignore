@@ -1,0 +1,5 @@
+dist/
+*.ipk
+*.tar.gz
+__pycache__/
+*.pyc

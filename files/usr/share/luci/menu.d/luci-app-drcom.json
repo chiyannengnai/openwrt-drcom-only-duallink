@@ -1,0 +1,14 @@
+{
+	"admin/services/drcom": {
+		"order": 60,
+		"title": "校园网自动切换",
+		"action": {
+			"type": "view",
+			"path": "drcom"
+		},
+		"depends": {
+			"acl": [ "luci-app-drcom" ],
+			"uci": { "drcom": true }
+		}
+	}
+}
