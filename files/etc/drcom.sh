@@ -88,6 +88,8 @@ WIFI_DEV="phy1-sta0"
 CPE_DEV="usb0"
 LAN_DEV="br-lan"
 HTTP_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+# 2026-12-23 手机真实登录抓包：realme RMX6688 / Android 16 / Chrome 159。
+MOBILE_UA="Mozilla/5.0 (Linux; Android 16; RMX6688 Build/BP2A.250605.015) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.107 Mobile Safari/537.36"
 
 # 运行期变量
 STOP=0
@@ -749,10 +751,23 @@ probe_all_links() {
 
 # ---------- 认证 ----------
 portal_login() {
-    local src="$1" user="$2" pass="$3" v
+    local src="$1" user="$2" pass="$3" link="${4:-WAN}" ua term_type r6 v
     v=$(date +%s | tail -c 5)
+    ua="$HTTP_UA"
+    term_type=1
+    r6="$R6"
+    set --
+    # 手机真实抓包（2026-12-23）：门户登录仍是 /drcom/login。
+    # 5G 中继按手机发 Android UA、terminal_type=2、R6=1，并带 Via 的
+    # X-Requested-With / Referer；WAN 保持原有桌面 PC 请求，不做伪装。
+    if [ "$link" = "WIFI" ]; then
+        ua="$MOBILE_UA"
+        term_type=2
+        r6=1
+        set -- -e "http://${SRV}/" -H "X-Requested-With: mark.via"
+    fi
     # 密码只经管道从标准输入交给 curl（upass@-），不出现在进程命令行。
-    printf '%s' "$pass" | curl -sS --connect-timeout 3 -m 10 --interface "$src" -A "$HTTP_UA" -G \
+    printf '%s' "$pass" | curl -sS --connect-timeout 3 -m 10 --interface "$src" -A "$ua" "$@" -G \
         --data-urlencode "callback=dr1003" \
         --data-urlencode "DDDDD=${user}" \
         --data-urlencode "upass@-" \
@@ -760,10 +775,10 @@ portal_login() {
         --data-urlencode "R1=$R1" \
         --data-urlencode "R2=$R2" \
         --data-urlencode "R3=$R3" \
-        --data-urlencode "R6=$R6" \
+        --data-urlencode "R6=$r6" \
         --data-urlencode "para=00" \
         --data-urlencode "v6ip=" \
-        --data-urlencode "terminal_type=1" \
+        --data-urlencode "terminal_type=$term_type" \
         --data-urlencode "lang=zh-cn" \
         --data-urlencode "jsVersion=4.1.3" \
         --data-urlencode "v=$v" \
@@ -842,7 +857,7 @@ attempt_login() {
     # 不先用 ping 探网关：很多校园网关不回 ICMP。是否可达直接由下面的
     # HTTP 认证请求判断，失败会按 curl 退出码进入退避。
     log "${label}：尝试登录（账号 ${acct}）"
-    res=$(portal_login "$ip" "$acct" "$pass")
+    res=$(portal_login "$ip" "$acct" "$pass" "$L")
     rc=$?
     NOW=$(date +%s)
     UPNOW=$(uptime_sec)

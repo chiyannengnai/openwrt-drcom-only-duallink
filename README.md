@@ -12,6 +12,7 @@
 
 - **双校园线按连接加权分流**：走有线的新连接约占 90%（LuCI 可选 50–90%），其余走 5G 中继；同一个五元组连接始终走同一路，不会把单条连接拆开。
 - **两条校园线各自自动登录**：每路有自己的账号、密码、退避时间和状态；掉线后独立重试，连续探测通过并稳定 20 秒后才重新加入。
+- **5G 中继可按手机身份登录（v1.0.5）**：根据 realme RMX6688 / Android 16 的真实抓包，5G 中继分支使用该 Android UA、`terminal_type=2`、`R6=1`、`Referer` 和 `X-Requested-With: mark.via`；有线 WAN 仍使用原来的 PC 登录参数。参考学校实测同一账号可让有线 PC、路由器 5G 中继（模拟手机）和真实手机同时在线。
 - **CPE 第三路保底**：两条校园线都不可用时，默认出口自动改为 USB CPE（`usb0`）。CPE 的内网管理地址仍然走主表，不受默认线路影响。
 - **轻量 HTTP 优先、HTTPS 多目标兜底健康探测**：每路先请求小米 `generate_204`（204 且空正文），再请求百度 `robots.txt`（200 且含 `Baiduspider`），通常第一个请求就成功；HTTP 失败或被门户劫持时，才依次尝试阿里云、小米、百度的 HTTPS 目标。所有目标都校验预期状态和正文，单个请求最多等 4 秒；三条线路并行、每路顺序回退、成功即停。正常路径只发三次轻量 HTTP，避免每轮三路 TLS 握手占用 MT7621 的 CPU；HTTPS 校验证书，门户劫持页不会通过。另保留不经 DNS 的 `https://223.5.5.5/resolve?name=www.aliyun.com&type=A` HTTPS 兜底：阿里云域名解析失败时立即尝试，三个域名目标都未成功时也会最后再试；要求 HTTP 200 且正文含 `"Status":0`，仍校验证书。
 - **LuCI 管理页**：服务开关、两路校园网账号/密码、5G 中继开关、有线占比（50/60/70/80/90%）、三路线路状态、最近事件、日志、**三路流量统计**（今日/本月/累计，下行/上行/合计）。
@@ -25,7 +26,7 @@
 1. 校园网使用 **Dr.COM 网页门户登录**（脚本调用 `http://<server>/drcom/login`，读取 JSONP `result:1` / `Error code: 205` / `result:0`）。
 2. 路由器是 **OpenWrt 24.10 / ImmortalWrt 24.10** 或相近的 fw4 + nftables + procd 系统，且有 `curl`、`ca-bundle`（HTTPS 证书）、`nft`、BusyBox `ip`（支持 `ip rule ... fwmark` 和 `iif lo`）和 `uci`。
 3. 有线 WAN 能直接 DHCP 得到校园网地址；USB CPE 通过 `usb0` 提供 DHCP 地址/默认网关（可选）。
-4. 双线同时在线通常需要**两个不同的 Dr.COM 账号**。同一账号能否多终端并发由学校/Dr.COM 策略决定；很多部署会互相踢下线，本项目不能绕过这个限制。
+4. 双线同时在线默认使用**两个不同的 Dr.COM 账号**；同一账号能否多终端并发由学校/Dr.COM 策略决定。v1.0.5 的 5G 中继会用 Android 手机登录特征，在参考学校实测可与同账号的有线 PC、真实手机并存；其他学校不保证，若互踢请改用两个账号，本项目不能绕过学校限制。
 
 **不适用**：PPPoE、802.1X、Ruijie、普通宽带拨号、需要客户端自绘/特殊加密的 Dr.COM 版本、只有手机网页认证的环境。默认 Dr.COM 门户地址是 `10.255.255.222`；不同学校的服务器地址和登录字段可能不同，需要自行改 `/etc/config/drcom` 的 `server` 等参数并核对脚本。
 
@@ -35,12 +36,12 @@
 
 ### 方法一：Releases 中的 IPK（推荐）
 
-1. 从 [Releases](https://github.com/chiyannengnai/openwrt-drcom-only-duallink/releases) 下载 `luci-app-drcom-duallink_1.0.4-1_all.ipk`（以及 `.sha256`）。
+1. 从 [Releases](https://github.com/chiyannengnai/openwrt-drcom-only-duallink/releases) 下载 `luci-app-drcom-duallink_1.0.5-1_all.ipk`（以及 `.sha256`）。
 2. 上传到路由器的 `/tmp/`，然后 SSH 安装：
 
 ```sh
 opkg update
-opkg install /tmp/luci-app-drcom-duallink_1.0.4-1_all.ipk
+opkg install /tmp/luci-app-drcom-duallink_1.0.5-1_all.ipk
 ```
 
 依赖：`luci-base`、`luci-compat`、`rpcd-mod-luci`、`curl`、`ca-bundle`、`firewall4`、`uci`（LuCI 常用环境基本已安装）。
@@ -92,7 +93,7 @@ uci commit network
 浏览器打开 `http://路由器IP/cgi-bin/luci/` → **服务 → 校园网自动切换**（直达 `/cgi-bin/luci/admin/services/drcom`）：
 
 1. 填**有线校园网账号 / 密码**；
-2. 如果要使用 5G 中继，另开“启用 5G 中继校园网”，填**另一个**账号/密码，并按 [5G 中继配置](docs/5g-relay.md) 先把 Wi-Fi STA 和对应的 DHCP 接口配好；
+2. 如果要使用 5G 中继，另开“启用 5G 中继校园网”，填另一个账号/密码（在允许按终端类别多会话的学校，也可填与有线相同的账号，由中继分支按手机身份登录），并按 [5G 中继配置](docs/5g-relay.md) 先把 Wi-Fi STA 和对应的 DHCP 接口配好；
 3. 确认接口 metric（见上）；
 4. 打开“启用自动切换与双线均衡”，点“保存并应用”。
 
@@ -133,10 +134,10 @@ uci commit drcom
 | `enabled` | `0`（仓库模板）/ `1`（运行） | 总开关；关闭会停止守护进程并撤销规则 |
 | `username` / `password` | 空 | 有线 Dr.COM 账号/密码 |
 | `server` | `10.255.255.222` | Dr.COM 门户服务器 |
-| `r1` / `r2` / `r3` / `r6` | `0` / 空 / `0` / `0` | 原脚本的 Dr.COM 登录参数；多数默认即可，特殊门户需自行调整 |
+| `r1` / `r2` / `r3` / `r6` | `0` / 空 / `0` / `0` | 有线 WAN 的 Dr.COM 登录参数；5G 中继分支按手机登录固定使用 `R6=1`（其余 R 参数沿用原值） |
 | `wan_device` | `wan` | 有线接口名 |
 | `wifi_enabled` | `0`（仓库模板） | 是否把 5G 中继作为第二路校园网 |
-| `wifi_username` / `wifi_password` | 空 | 5G 中继的另一个账号/密码 |
+| `wifi_username` / `wifi_password` | 空 | 5G 中继的账号/密码；可以是有线账号（若学校按终端类别允许多会话），否则用另一个账号 |
 | `wifi_device` | `phy1-sta0` | 5G STA 接口名（用 `iw dev` 查） |
 | `cpe_device` | `usb0` | USB CPE 的网卡名；没有 CPE 时保留默认即可 |
 | `lan_device` | `br-lan` | 做分流的 LAN 网桥接口名 |
