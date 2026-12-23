@@ -13,7 +13,7 @@
 - **双校园线按连接加权分流**：走有线的新连接约占 90%（LuCI 可选 50–90%），其余走 5G 中继；同一个五元组连接始终走同一路，不会把单条连接拆开。
 - **两条校园线各自自动登录**：每路有自己的账号、密码、退避时间和状态；掉线后独立重试，连续探测通过并稳定 20 秒后才重新加入。
 - **CPE 第三路保底**：两条校园线都不可用时，默认出口自动改为 USB CPE（`usb0`）。CPE 的内网管理地址仍然走主表，不受默认线路影响。
-- **HTTPS 多目标健康探测**：每路优先请求阿里云 `robots.txt`，失败后依次尝试小米 `generate_204` 和百度 `robots.txt`，返回预期状态且正文签名匹配就算在线并停止后续请求；单个请求最多等 4 秒。三条线路并行探测，但同一路内顺序回退，最多只同时建立三个 TLS 连接，避免低性能路由器被并发握手拖慢。HTTPS 校验证书，避免门户劫持页被误判为在线；不探测容易被校园出口拦截的 HTTP 80 端口。另保留不经 DNS 的 `https://223.5.5.5/resolve?name=www.aliyun.com&type=A` 兜底：阿里云域名解析失败时立即尝试，三个域名目标都未成功时也会最后再试；要求 HTTP 200 且正文含 `"Status":0`，仍校验证书。
+- **轻量 HTTP 优先、HTTPS 多目标兜底健康探测**：每路先请求小米 `generate_204`（204 且空正文），再请求百度 `robots.txt`（200 且含 `Baiduspider`），通常第一个请求就成功；HTTP 失败或被门户劫持时，才依次尝试阿里云、小米、百度的 HTTPS 目标。所有目标都校验预期状态和正文，单个请求最多等 4 秒；三条线路并行、每路顺序回退、成功即停。正常路径只发三次轻量 HTTP，避免每轮三路 TLS 握手占用 MT7621 的 CPU；HTTPS 校验证书，门户劫持页不会通过。另保留不经 DNS 的 `https://223.5.5.5/resolve?name=www.aliyun.com&type=A` HTTPS 兜底：阿里云域名解析失败时立即尝试，三个域名目标都未成功时也会最后再试；要求 HTTP 200 且正文含 `"Status":0`，仍校验证书。
 - **LuCI 管理页**：服务开关、两路校园网账号/密码、5G 中继开关、有线占比（50/60/70/80/90%）、三路线路状态、最近事件、日志、**三路流量统计**（今日/本月/累计，下行/上行/合计）。
 - **低冲突路由设计**：均衡用 nftables `meta mark` + 五元组 jhash，不占用 `ct mark`；可与启用 `ct mark` 的 UA2F 共存。
 - 不依赖 mwan3；停止/卸载服务时会清理它加的 `ip rule`、路由表 100/101/91、metric 10 默认路由和 `inet drcom_lb` 表。
@@ -35,12 +35,12 @@
 
 ### 方法一：Releases 中的 IPK（推荐）
 
-1. 从 [Releases](https://github.com/chiyannengnai/openwrt-drcom-only-duallink/releases) 下载 `luci-app-drcom-duallink_1.0.3-1_all.ipk`（以及 `.sha256`）。
+1. 从 [Releases](https://github.com/chiyannengnai/openwrt-drcom-only-duallink/releases) 下载 `luci-app-drcom-duallink_1.0.4-1_all.ipk`（以及 `.sha256`）。
 2. 上传到路由器的 `/tmp/`，然后 SSH 安装：
 
 ```sh
 opkg update
-opkg install /tmp/luci-app-drcom-duallink_1.0.3-1_all.ipk
+opkg install /tmp/luci-app-drcom-duallink_1.0.4-1_all.ipk
 ```
 
 依赖：`luci-base`、`luci-compat`、`rpcd-mod-luci`、`curl`、`ca-bundle`、`firewall4`、`uci`（LuCI 常用环境基本已安装）。
@@ -158,7 +158,7 @@ uci commit drcom
 
 ## 工作方式（简述）
 
-1. **探测**：每 2 秒同时探测有线、5G 中继、CPE 三路。同一路内先试阿里云的 `robots.txt`，失败才依次试小米的 `generate_204`、百度的 `robots.txt`，任何一个返回预期状态和正文签名就算该路在线并停止。单个请求最多等 4 秒，三条线路并行、同一路内顺序回退，因此最多同时只有三个 TLS 连接。若阿里云域名解析失败，会提前用不经 DNS 的 `https://223.5.5.5/resolve?name=www.aliyun.com&type=A` 兜底；三个域名目标都失败时也会最后再试（HTTP 200 且正文含 `"Status":0`，仍校验证书）。每路用一条 `iif lo from <源IP> lookup <自己的表>` 的 `ip rule` 锁定本机流量到 100 / 101 / 91，`curl --interface` 绑定源地址，因此不会因默认线路不同而测错线，目的地换 IP 也不受影响。探测和登录都不依赖 ICMP ping。
+1. **探测**：每 2 秒同时探测有线、5G 中继、CPE 三路。同一路内先试轻量 HTTP：小米 `generate_204`（要求 204 且正文为空）、百度 `robots.txt`（要求 200 且含 `Baiduspider`）；任一成功即停止。两个 HTTP 目标都失败时，才依次试阿里云、小米、百度的 HTTPS 目标（校验证书）；单个请求最多等 4 秒，三条线路并行、同一路内顺序回退。若阿里云 HTTPS 域名解析失败，会提前用不经 DNS 的 `https://223.5.5.5/resolve?name=www.aliyun.com&type=A` 兜底；三个 HTTPS 域名目标都失败时也会最后再试（HTTP 200 且正文含 `"Status":0`，仍校验证书）。每路用一条 `iif lo from <源IP> lookup <自己的表>` 的 `ip rule` 锁定本机流量到 100 / 101 / 91，`curl --interface` 绑定源地址，因此不会因默认线路不同而测错线，目的地换 IP 也不受影响。探测和登录都不依赖 ICMP ping。
 2. **判定**：在线的一路连续 2 次失败就移出；掉线的路按 10→20→40→80→160→180 秒退避登录自己的账号（接口 205 等 45 秒，`result:0` 的冻结时间 + 15 秒，最多 300 秒）。登录返回成功并联网验证后，还要连续通过探测且稳定 20 秒才重新加入。
 3. **模式**：`bond`（两路校园线都在）→ `wan` 或 `wifi`（仅一路）→ `cpe`（两路都不可用且 CPE 在线）→ `none`（都不可用，等恢复）。每次切换会清 conntrack / fw4 flowtable。
 4. **加权分流**：`nft inet drcom_lb` 在 prerouting 先让来自 `br-lan` 且目的地属于回环、私网、链路本地、组播、广播或保留地址范围（`skip_dst`）的包直接 `return`，不参与打标；其余公网 IPv4 TCP/UDP 流量按五元组 `jhash mod 100`，哈希值小于 `100 - wan_share` 的写 `meta mark 1` → `ip rule pref 170 fwmark 0x1 lookup 101`（5G 中继）；其余走 main 表里的 metric 10 有线默认路由。`ip rule pref 150` 额外把 `192.168.0.0/16` 留给 main 表，保证 CPE 管理页等内网访问不被误分流。

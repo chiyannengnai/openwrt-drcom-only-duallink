@@ -15,17 +15,16 @@
 #       wifi  -> metric10 via 5G 中继
 #       cpe   -> metric10 via CPE
 #       none  -> 不加覆盖
-#   - 每轮三路并发；每路依次尝试三个 HTTPS 目标（单个 4 秒超时，成功即停，
-#     不做 HTTP 80 探测，有些校园出口会拦 80）；DNS 失败或三个域名目标都未成功
-#     时，再用不经 DNS 的 223.5.5.5 HTTPS 状态页兜底；三路共三个并发 TLS 连接，
-#     不用九个同时握手，避免把 MT7621 的 CPU/校园 AP 压到探针超时。
+#   - 每轮三路并发；每路先试轻量 HTTP 204 和百度 robots.txt，均不可用时再依次
+#     回退到 HTTPS 阿里/小米/百度（4 秒超时，成功即停、HTTPS 校验证书）。
+#     正常路径不建立 TLS，避免每次探测都消耗 MT7621 的 CPU。
 #     任何一路连续 2 次探测失败就移出，只有另一条校园线可用就单线，两条
 #     都不可用才用 CPE。
 #     掉线那一路按 10s 起步退避重新登录；
 #     接口返回成功且联网验证后，还要连续 2 次探测成功并稳定 20 秒才重新加入。
 #   - 每路一条本机源地址规则（pref190/191/192 + iif lo from 自己的 IP lookup
-#     自己的表 100/101/91）。curl --interface 绑定源地址后，探测（任意 HTTPS
-#     域名）和认证网关都固定走自己的出口；只匹配本机生成的包，不碰转发。
+#     自己的表 100/101/91）。curl --interface 绑定源地址后，探测和认证网关
+#     都固定走自己的出口；只匹配本机生成的包，不碰转发。
 #   - bond 时 pref170 fwmark 0x1 lookup 101，nft 在 prerouting 对来自
 #     br-lan 的 IPv4 TCP/UDP 按五元组 jhash 对 100 取模：落在 wan_share %
 #     内写 meta mark 0（走有线），其余写 1（走 5G 中继），同一连接稳定；
@@ -636,14 +635,15 @@ cleanup_policy() {
     fi
 }
 
-# ---------- 健康检查（HTTPS，校验证书） ----------
-# 每路依次尝试三个提供方的目标，成功即停止，任一返回预期的有效响应即算在线：
+# ---------- 健康检查（轻量 HTTP 优先，HTTPS 兜底） ----------
+# 正常在线时只用 HTTP：小米 generate_204（204+空响应）和百度 robots.txt（200+签名）。
+# HTTP 失败时再按顺序回退到 HTTPS，校验证书，任一返回预期响应即算在线：
 #   阿里云 robots.txt -> 200 + User-agent:
 #   小米 generate_204 -> 204 + 空响应体
 #   百度 robots.txt -> 200 + Baiduspider
-# HTTPS 校验证书，门户劫持页或坏证书不会得到 200。每个请求用 --interface
-# 绑定源地址，配合 iif lo + from IP 的规则固定走自己的表。不探测 HTTP 80：
-# 实测该校园出口会拦 80 但 HTTPS 正常，旧 HTTP 探针因此误判全部离线。
+# HTTPS 校验证书；轻量 HTTP 也严格校验 204/空响应和正文签名，门户劫持页不会
+# 通过。每个请求用 --interface 绑定源地址，配合 iif lo + from IP 的规则固定
+# 走自己的表。2026-12-23 在 UA2F 修复后三路 HTTP 探测均实测成功。
 # DNS 解析失败（curl rc=6）或三个域名目标都未成功时，用不经 DNS 的
 # https://223.5.5.5/resolve?name=www.aliyun.com&type=A（200 且含 "Status":0）兜底。
 probe_url() {
@@ -664,16 +664,26 @@ probe_url() {
     return 0
 }
 
-# 三路各自调用 http_ok（并发），但同一路内部是回退顺序：通常第一个 200
-# 就成功。只有第一个目标不可用才试后续目标，避免 9 个 TLS 握手同时挤在 MT7621
-# 上把 CPU/校园 AP 压垮造成误判；若域名解析直接失败（例如默认路由在未认证线路
-# 导致 dnsmasq 不可用），会提前使用不经 DNS 的 223.5.5.5 HTTPS 端点兜底。
+# 三路各自调用 http_ok（并发），同一路内部是回退顺序：通常第一个 HTTP 204
+# 就成功，不进入 HTTPS 分支。只有轻量 HTTP 目标都失败才试后续 HTTPS 目标；
+# 若域名解析直接失败（例如默认路由在未认证线路导致 dnsmasq 不可用），
+# 会提前使用不经 DNS 的 223.5.5.5 HTTPS 端点兜底。
 http_ok() {
     local src="$1" tag="${2:-default}" dir tried_ip=0
     dir="/tmp/drcom_http.${tag}.$$"
     rm -rf "$dir"
     mkdir -p "$dir" || return 1
     PROBE_LAST_RC=0
+    # 轻量探针：这两项在本校实测均可用，CPU 约 0.02–0.04s（HTTPS 需 0.7–1.1s）。
+    # 仍校验状态码/正文；门户劫持页不会通过，失败后再走完整 HTTPS 备用链。
+    if probe_url "$src" "http://connect.rom.miui.com/generate_204" "$dir/a.hdr" "$dir/a.body" 204 ""; then
+        rm -rf "$dir"
+        return 0
+    fi
+    if probe_url "$src" "http://www.baidu.com/robots.txt" "$dir/a.hdr" "$dir/a.body" 200 "Baiduspider"; then
+        rm -rf "$dir"
+        return 0
+    fi
     if probe_url "$src" "https://www.aliyun.com/robots.txt" "$dir/a.hdr" "$dir/a.body" 200 "User-agent:"; then
         rm -rf "$dir"
         return 0
