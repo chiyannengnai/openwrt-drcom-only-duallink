@@ -59,8 +59,8 @@ ip -4 route show default
 
 ```sh
 uci set drcom.main.wifi_device='phy1-sta0'
-uci set drcom.main.wifi_username='第二个校园网账号'
-uci set drcom.main.wifi_password='第二个账号的密码'
+uci set drcom.main.wifi_username='你的 5G 中继账号'   # 可与有线账号相同
+uci set drcom.main.wifi_password='对应密码'
 uci set drcom.main.wifi_enabled='1'
 uci commit drcom
 /etc/init.d/drcom restart
@@ -68,7 +68,7 @@ uci commit drcom
 
 注意：
 
-- `wifi_username` 与有线账号**最好不同**；同一 Dr.COM 账号在两路同时登录，很多学校会互相踢下线。
+- `wifi_username` **可以填与有线相同的账号**：5G 中继会按 Android 手机身份登录（`terminal_type=2`、`R6=1` 和手机 UA/请求头），参考学校实测同账号的有线 PC、路由器中继和真实手机可同时在线。是否允许多终端并发由学校/Dr.COM 策略决定；若你所在学校仍会互踢，请改用另一个账号。
 - 务必确认 `wwan` 已加入防火墙的 `wan` 区域并开启 NAT 伪装（Masquerading），否则路由器本机探测与登录会显示正常，但局域网客户端分流到 `phy1-sta0` 的流量会无法上网。
 - 如果你的 STA 还处于“已关联但未获 IP”的状态，先检查 DHCP 和无线信号再看 `drcom.log`；插件不会帮你修无线。
 - 不想用中继时，页面关闭“启用 5G 中继校园网线路”即可（`wifi_enabled=0`），不用动无线配置。

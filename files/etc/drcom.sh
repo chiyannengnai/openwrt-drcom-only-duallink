@@ -5,7 +5,8 @@
 #
 # 架构:
 #   - 有线 WAN（wan，账号 USER/PASS）和 5G 中继（phy1-sta0，账号
-#     WIFI_USER/WIFI_PASS）用两个不同账号各自登录，可同时在线。
+#     WIFI_USER/WIFI_PASS）账号可相同也可不同。WiFi 分支按 Android 手机
+#     特征登录；同账号能否多终端并发取决于学校策略，参考学校实测可并存。
 #   - 表 100/101/91 分别给 有线/无线/CPE 做源+目的探测和认证路由，
 #     探测/登录永远绑定源 IP 并用规则锁定到自己的表，不依赖主路由。
 #   - 默认路由：netifd 保持 wan metric 20、wwan metric 40、CPE metric 30。
@@ -1352,7 +1353,7 @@ run_daemon() {
     STATE_SINCE=$NOW
     LAST_EVENT="守护进程已启动"
     traffic_load
-    log "drcom v9 启动：有线 ${WAN_DEV}（账号 ${USER:-未配置}） + 5G 中继 ${WIFI_DEV}（${WIFI_ENABLED}，账号 ${WIFI_USER:-未配置}） + CPE ${CPE_DEV}；各用独立账号"
+    log "drcom v9 启动：有线 ${WAN_DEV}（账号 ${USER:-未配置}） + 5G 中继 ${WIFI_DEV}（${WIFI_ENABLED}，账号 ${WIFI_USER:-未配置}） + CPE ${CPE_DEV}；5G 中继按手机身份登录"
     sync_links
 
     # 启动时立即判断已有会话，不等稳定窗口；之后每轮三路并发、每路依次回退。

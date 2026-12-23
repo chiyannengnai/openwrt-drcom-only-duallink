@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES_DIR = ROOT / "files"
 
 PKG_NAME = "luci-app-drcom-duallink"
-PKG_VERSION = "1.0.5"
+PKG_VERSION = "1.0.6"
 PKG_RELEASE = "1"
 PKG_ARCH = "all"
 PKG_MAINTAINER = "chiyannengnai <155827440+chiyannengnai@users.noreply.github.com>"

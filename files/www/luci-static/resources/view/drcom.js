@@ -333,15 +333,15 @@ return view.extend({
 		o = s.option(form.Flag, 'wifi_enabled', _('启用 5G 中继校园网'));
 		o.rmempty = false;
 		o.default = '1';
-		o.description = _('路由器 5G 无线同时连接校园网的 Wi-Fi 作为第二条校园线路（需要另一个账号；SSID 用无线配置设置）。');
+		o.description = _('路由器 5G 无线同时连接校园网的 Wi-Fi 作为第二条校园线路（账号可与有线相同；SSID 用无线配置设置）。');
 
 		o = s.option(form.Value, 'wifi_username', _('5G 中继校园网账号'));
-		o.placeholder = '另一个校园网账号';
-		o.description = _('必须与有线账号不同：同一账号在多设备同时登录会互相踢下线。');
+		o.placeholder = '校园网账号（可与有线相同）';
+		o.description = _('可以填与有线相同的账号：中继会按手机身份登录，参考学校实测可同账号多终端在线；若学校限制，请改用另一个账号。');
 
 		o = s.option(form.Value, 'wifi_password', _('5G 中继校园网密码'));
 		o.password = true;
-		o.description = _('与有线密码分开保存，不会写入日志。');
+		o.description = _('按 5G 中继账号保存，可与有线密码相同，不会写入日志。');
 
 		o = s.option(form.ListValue, 'wan_share', _('有线校园网连接占比'));
 		o.rmempty = false;
